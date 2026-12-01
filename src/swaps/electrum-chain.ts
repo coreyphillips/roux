@@ -7,7 +7,7 @@
 
 import crypto from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
-import type { chain } from 'beignet/lightning';
+import { chain } from 'beignet/lightning';
 import { ISwapChain, ISwapChainOutput, ISwapFundingCandidate } from './types';
 
 function scriptHash(script: Buffer): string {
@@ -20,22 +20,29 @@ function scriptHash(script: Buffer): string {
 }
 
 export class ElectrumChain implements ISwapChain {
-	private tip = 0;
+	private tip: number | undefined;
 	private subscribed: Promise<void> | null = null;
 
 	constructor(private readonly backend: chain.IChainBackend) {}
 
 	private async ensureTip(): Promise<void> {
 		if (!this.subscribed) {
-			this.subscribed = this.backend.subscribeToHeaders((height) => {
-				if (height > this.tip) this.tip = height;
-			});
+			this.subscribed = this.backend
+				.subscribeToHeaders((height) => {
+					this.tip = height;
+				})
+				.catch((err) => {
+					this.subscribed = null;
+					throw err;
+				});
 		}
 		await this.subscribed;
 	}
 
 	async currentHeight(): Promise<number> {
 		await this.ensureTip();
+		if (this.tip === undefined)
+			throw new Error('Electrum has not reported a chain tip');
 		return this.tip;
 	}
 
@@ -44,7 +51,8 @@ export class ElectrumChain implements ISwapChain {
 			const raw = await this.backend.getTransaction(txidHex);
 			if (bitcoin.Transaction.fromBuffer(raw).getId() !== txidHex) return null;
 			return raw;
-		} catch {
+		} catch (err) {
+			if (err instanceof chain.ChainBackendUnavailableError) throw err;
 			return null;
 		}
 	}
@@ -69,7 +77,7 @@ export class ElectrumChain implements ISwapChain {
 			return {
 				valueSat: BigInt(coin.valueSat),
 				script: out.script,
-				confirmations: coin.height > 0 ? tip - coin.height + 1 : 0,
+				confirmations: confirmationsAt(tip, coin.height),
 				height: coin.height
 			};
 		}
@@ -80,7 +88,10 @@ export class ElectrumChain implements ISwapChain {
 		for (const entry of history) {
 			if (entry.txid === txidHex) continue;
 			const spender = await this.getTransaction(entry.txid);
-			if (!spender) continue;
+			if (!spender)
+				throw new Error(
+					`Cannot verify unspent output without history transaction ${entry.txid}`
+				);
 			const spends = bitcoin.Transaction.fromBuffer(spender).ins.some(
 				(i) => i.hash.equals(fundingHash) && i.index === vout
 			);
@@ -89,7 +100,7 @@ export class ElectrumChain implements ISwapChain {
 		return {
 			valueSat: BigInt(out.value),
 			script: out.script,
-			confirmations: own.height > 0 ? tip - own.height + 1 : 0,
+			confirmations: confirmationsAt(tip, own.height),
 			height: own.height
 		};
 	}
@@ -152,7 +163,7 @@ export class ElectrumChain implements ISwapChain {
 				scriptHash(out.script)
 			);
 			const own = history.find((h) => h.txid === txidHex);
-			if (own) return own.height > 0 ? tip - own.height + 1 : 0;
+			if (own) return confirmationsAt(tip, own.height);
 		}
 		return null;
 	}
@@ -160,4 +171,8 @@ export class ElectrumChain implements ISwapChain {
 	async broadcast(rawHex: string): Promise<string> {
 		return this.backend.broadcastTransaction(rawHex);
 	}
+}
+
+function confirmationsAt(tip: number, height: number): number {
+	return height > 0 ? Math.max(0, tip - height + 1) : 0;
 }

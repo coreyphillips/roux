@@ -32,7 +32,22 @@ describe('node URIs', () => {
 		});
 		expect(() => parseNodeUri('nope')).to.throw(/missing @/);
 		expect(() => parseNodeUri(`${PK}@host`)).to.throw(/port/);
+		expect(() => parseNodeUri(`${PK}@host:9735oops`)).to.throw(/port/);
 		expect(formatNodeUri(PK, '::1', 1)).to.equal(`${PK}@[::1]:1`);
+	});
+
+	it('keeps the endpoint and relay from an Umbrel pairing URI', () => {
+		const id = 'ab'.repeat(32);
+		const relay = 'https://relay.example/';
+		expect(
+			parseNodeUri(`${PK}@iroh:${id}?relay=${encodeURIComponent(relay)}`)
+		).to.deep.equal({
+			pubkeyHex: PK,
+			host: id,
+			port: 0,
+			iroh: { endpointId: id, relayUrl: relay }
+		});
+		expect(() => parseNodeUri(`${PK}@iroh:bad-id`)).to.throw();
 	});
 });
 

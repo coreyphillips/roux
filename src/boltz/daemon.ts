@@ -8,11 +8,14 @@
  * refund or a claim needs only the node and the chain.
  */
 
+import { createECDH } from 'node:crypto';
+import { isPrivate } from '@bitcoinerlab/secp256k1';
 import fs from 'fs';
 import path from 'path';
 import { BeignetClient } from '../client';
 import { createClnClient } from '../cln';
 import { createLndClient } from '../lnd';
+import { NoisePeerLink } from '../link/noise-link';
 import { FileStorage } from '../storage';
 import { RouxLog, noopLog } from '../types';
 import { parseNodeUri } from '../uri';
@@ -21,7 +24,7 @@ import { ISwapChain } from '../swaps/types';
 import { IBoltzDaemonConfig } from './config';
 import { RpcAuth, isLoopback, serverCredentials } from './auth';
 import { BoltzService } from './service';
-import { startBoltzServer } from './server';
+import { IBoltzServer, startBoltzServer } from './server';
 
 const RECONNECT_MS = 60_000;
 const RESUME_RETRY_MS = 30_000;
@@ -101,15 +104,49 @@ function trust(
 	return isLoopback(host) ? { rejectUnauthorized: false } : {};
 }
 
+/** Keep the Iroh identity in the wallet backup, including when the host supplied it. */
+function daemonPeerLink(
+	config: IBoltzDaemonConfig,
+	storage: FileStorage,
+	log: RouxLog
+): NoisePeerLink | undefined {
+	if (!parseNodeUri(config.provider).iroh) return undefined;
+	const keyName = 'boltz:iroh-peer-key';
+	const stored = storage.loadWalletData(keyName);
+	let hex = config.peerKeyFile
+		? fs.readFileSync(config.peerKeyFile, 'utf8').trim().toLowerCase()
+		: stored;
+	if (hex === null) {
+		const pair = createECDH('secp256k1');
+		pair.generateKeys();
+		hex = pair.getPrivateKey('hex').padStart(64, '0');
+	}
+	const key = Buffer.from(hex, 'hex');
+	if (!/^[a-f\d]{64}$/i.test(hex) || !isPrivate(key)) {
+		throw new Error(
+			'Invalid Iroh peer key. Expected a 32-byte secp256k1 private key in hex.'
+		);
+	}
+	if (stored !== null && stored !== hex) {
+		throw new Error(
+			'The configured Iroh peer key differs from the identity in the swap store. Use its original key.'
+		);
+	}
+	if (stored === null) storage.saveWalletData(keyName, hex);
+	return new NoisePeerLink({ network: config.network, privateKey: key, log });
+}
+
 export function buildDaemonClient(
 	config: IBoltzDaemonConfig,
 	chain: ISwapChain,
 	log: RouxLog
 ): BeignetClient {
 	const storage = new FileStorage(config.storePath);
+	const link = daemonPeerLink(config, storage, log);
 	if (config.node === 'lnd') {
 		const lnd = config.lnd!;
 		return createLndClient({
+			link,
 			host: lnd.host,
 			port: lnd.restPort,
 			macaroonHex: lndMacaroonHex(lnd.macaroon),
@@ -123,6 +160,7 @@ export function buildDaemonClient(
 	}
 	const cln = config.cln!;
 	return createClnClient({
+		link,
 		host: cln.host,
 		port: cln.port,
 		rune: cln.rune,
@@ -140,14 +178,35 @@ export async function startBoltzDaemon(
 	options: IBoltzDaemonOptions = {}
 ): Promise<IBoltzDaemon> {
 	const log = options.log ?? noopLog;
+	const auth = new RpcAuth({
+		noMacaroons: config.rpc.noMacaroons,
+		password: config.rpc.password,
+		adminMacaroonPath: config.rpc.adminMacaroonPath,
+		readonlyMacaroonPath: config.rpc.readonlyMacaroonPath
+	});
+	const { minted } = auth.init();
+	if (minted.length > 0) log('boltz_macaroons_minted', { files: minted });
+	const transport = serverCredentials({
+		certPath: config.rpc.tlsCertPath,
+		keyPath: config.rpc.tlsKeyPath,
+		noTls: config.rpc.noTls,
+		host: config.rpc.host
+	});
+	if (transport.warning) log('boltz_tls', { warning: transport.warning });
+
 	const chain =
 		options.chain ?? new BitcoinCoreChain({ ...config.bitcoind, log });
-	const client = options.client ?? buildDaemonClient(config, chain, log);
 	const provider = parseNodeUri(config.provider).pubkeyHex;
+	const client = options.client ?? buildDaemonClient(config, chain, log);
 
 	try {
 		await client.open();
 	} catch (err) {
+		await client
+			.close()
+			.catch((closeErr) =>
+				log('boltz_close_failed', { error: String(closeErr) })
+			);
 		throw new Error(
 			`could not reach the ${config.node.toUpperCase()} node: ${
 				err instanceof Error ? err.message : String(err)
@@ -155,8 +214,10 @@ export async function startBoltzDaemon(
 		);
 	}
 
+	let stopping = false;
 	let connecting: Promise<void> | null = null;
 	const ensureProvider = async (): Promise<void> => {
+		if (stopping) throw new Error('daemon is stopping');
 		if (client.isConnected(provider)) return;
 		if (!connecting) {
 			connecting = client
@@ -187,10 +248,14 @@ export async function startBoltzDaemon(
 	// safe: a swap already running keeps its loop, and nothing is paid or
 	// funded by a resume that was not asked to.
 	const resumeSwaps = async (): Promise<number> => {
-		const [reverse, submarine] = await Promise.all([
+		const [reverseResult, submarineResult] = await Promise.allSettled([
 			client.swaps.reverse.resume({ run: true }),
 			client.swaps.submarine.resume({ run: true })
 		]);
+		if (reverseResult.status === 'rejected') throw reverseResult.reason;
+		if (submarineResult.status === 'rejected') throw submarineResult.reason;
+		const reverse = reverseResult.value;
+		const submarine = submarineResult.value;
 		const errors = [...reverse.errors, ...submarine.errors];
 		log('boltz_swaps_resumed', {
 			reverse: reverse.resumed.length,
@@ -202,7 +267,8 @@ export async function startBoltzDaemon(
 		});
 		return errors.length;
 	};
-	let resumeTimer: NodeJS.Timeout | null = null;
+	let resumeTimer: NodeJS.Timeout | undefined;
+	let resuming: Promise<void>;
 	const attemptResume = async (): Promise<void> => {
 		let errors: number;
 		try {
@@ -213,38 +279,28 @@ export async function startBoltzDaemon(
 			});
 			errors = 1;
 		}
-		if (errors === 0) {
-			if (resumeTimer) {
-				clearInterval(resumeTimer);
-				resumeTimer = null;
-			}
-			return;
-		}
-		if (!resumeTimer) {
-			resumeTimer = setInterval(
-				() => void attemptResume(),
-				options.resumeRetryMs ?? RESUME_RETRY_MS
-			);
+		if (errors > 0 && !stopping) {
+			resumeTimer = setTimeout(() => {
+				resuming = attemptResume();
+			}, options.resumeRetryMs ?? RESUME_RETRY_MS);
 			resumeTimer.unref?.();
 		}
 	};
-	await attemptResume();
+	resuming = attemptResume();
+	await resuming;
 
-	const auth = new RpcAuth({
-		noMacaroons: config.rpc.noMacaroons,
-		password: config.rpc.password,
-		adminMacaroonPath: config.rpc.adminMacaroonPath,
-		readonlyMacaroonPath: config.rpc.readonlyMacaroonPath
-	});
-	const { minted } = auth.init();
-	if (minted.length > 0) log('boltz_macaroons_minted', { files: minted });
-	const transport = serverCredentials({
-		certPath: config.rpc.tlsCertPath,
-		keyPath: config.rpc.tlsKeyPath,
-		noTls: config.rpc.noTls,
-		host: config.rpc.host
-	});
-	if (transport.warning) log('boltz_tls', { warning: transport.warning });
+	const shutdown = async (server?: IBoltzServer): Promise<void> => {
+		stopping = true;
+		clearInterval(timer);
+		clearTimeout(resumeTimer);
+		try {
+			await server?.close();
+		} finally {
+			// A pass can start swap loops. Park them only after this pass finishes.
+			await Promise.allSettled([resuming, connecting]);
+			await client.close();
+		}
+	};
 
 	let requestStop: () => void = () => undefined;
 	const stopRequested = new Promise<void>((resolve) => {
@@ -273,9 +329,7 @@ export async function startBoltzDaemon(
 			log
 		});
 	} catch (err) {
-		clearInterval(timer);
-		if (resumeTimer) clearInterval(resumeTimer);
-		await client.close();
+		await shutdown();
 		throw err;
 	}
 
@@ -287,14 +341,7 @@ export async function startBoltzDaemon(
 		tls: transport.tls,
 		stopRequested,
 		close: (): Promise<void> => {
-			if (!closing) {
-				closing = (async (): Promise<void> => {
-					clearInterval(timer);
-					if (resumeTimer) clearInterval(resumeTimer);
-					await server.close();
-					await client.close();
-				})();
-			}
+			if (!closing) closing = shutdown(server);
 			return closing;
 		}
 	};

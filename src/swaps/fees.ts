@@ -33,29 +33,32 @@ export function feeForRate(
 	feeRateSatPerVb: number,
 	caps: { maxFeeSat: bigint }
 ): IBuiltClaim {
-	if (!(feeRateSatPerVb > 0)) {
-		throw new SwapError('fee rate must be positive', 'fee');
+	if (!Number.isFinite(feeRateSatPerVb) || feeRateSatPerVb <= 0) {
+		throw new SwapError('fee rate must be finite and positive', 'fee');
 	}
 	let probe: bitcoin.Transaction;
 	try {
-		probe = build(1_000n);
+		// Size the spend with a minimal fee so a small, spendable output
+		// is not rejected just because a larger probe would leave dust.
+		probe = build(1n);
 	} catch (err) {
 		throw new SwapError(
-			`claim does not build: ${
+			`swap spend does not build: ${
 				err instanceof Error ? err.message : String(err)
 			}`,
 			'fee'
 		);
 	}
 	const vsize = probe.virtualSize() + SIGNATURE_PAD_VBYTES;
-	let feeSat = BigInt(Math.ceil(vsize * feeRateSatPerVb));
-	if (feeSat > caps.maxFeeSat) feeSat = caps.maxFeeSat;
+	const estimated = Math.ceil(vsize * feeRateSatPerVb);
+	const feeSat =
+		estimated >= caps.maxFeeSat ? caps.maxFeeSat : BigInt(estimated);
 	let tx: bitcoin.Transaction;
 	try {
 		tx = build(feeSat);
 	} catch (err) {
 		throw new SwapError(
-			`claim does not build at ${feeSat} sat: ${
+			`swap spend does not build at ${feeSat} sat: ${
 				err instanceof Error ? err.message : String(err)
 			}`,
 			'fee'

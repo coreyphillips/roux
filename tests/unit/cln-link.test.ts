@@ -170,6 +170,65 @@ describe('ClnPeerLink over a fake clnrest', function () {
 		}
 	});
 
+	it('requires notification readiness, retries setup, and stops a pending subscription', async () => {
+		const cln = await fakeCln('r');
+		let subscriptions = 0;
+		let closed = 0;
+		let rejectReady!: (error: Error) => void;
+		let confirmReady!: () => void;
+		let disconnect!: () => void;
+		const link = new ClnPeerLink({
+			host: '127.0.0.1',
+			port: cln.port,
+			rune: 'r',
+			https: false,
+			resubscribeDelayMs: 5,
+			notifications: (_onEvent, onClose) => {
+				disconnect = onClose;
+				subscriptions++;
+				return {
+					ready: new Promise<void>((resolve, reject) => {
+						confirmReady = resolve;
+						rejectReady = reject;
+					}),
+					close: () => {
+						closed++;
+					}
+				};
+			}
+		});
+		try {
+			const first = link.open();
+			await waitFor(() => subscriptions === 1, 'initial notifications');
+			const observed = Promise.allSettled([first, link.open()]);
+			expect(() => link.nodeIdHex()).to.throw(/has not completed/);
+			rejectReady(new Error('notification authorization failed'));
+			expect((await observed).map((result) => result.status)).to.deep.equal([
+				'rejected',
+				'rejected'
+			]);
+			expect(closed).to.equal(1);
+			const retry = link.open();
+			await waitFor(() => subscriptions === 2, 'notification retry');
+			confirmReady();
+			await retry;
+			expect(link.nodeIdHex()).to.equal(OUR_ID);
+			disconnect();
+			await waitFor(
+				() => subscriptions === 3,
+				'reconnect after a live disconnect'
+			);
+			await link.close();
+			expect(closed).to.equal(2);
+			expect(
+				cln.calls.filter((call) => call.path === '/v1/listpeers')
+			).to.have.length(2);
+		} finally {
+			await link.close();
+			await cln.close();
+		}
+	});
+
 	it('a wrong rune is refused before anything is sent', async () => {
 		const cln = await fakeCln('right');
 		const link = new ClnPeerLink({

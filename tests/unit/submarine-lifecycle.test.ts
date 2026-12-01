@@ -17,6 +17,7 @@ import { linkPair } from '../swaps/fake-link';
 import { MockChain } from '../swaps/mock-chain';
 import { FakePayer } from '../swaps/fake-payer';
 import { FakeFunder } from '../swaps/fake-funder';
+import { waitFor } from '../helpers';
 
 interface IScene {
 	client: SwapClient;
@@ -117,6 +118,83 @@ function mineTo(s: IScene, height: number): void {
 }
 
 describe('SubmarineSwap lifecycle', function () {
+	it('submits one wallet payment when two handles fund the same swap concurrently', async function () {
+		const s = scene();
+		const swap = await s.client.submarine.create(s.provider.id, {
+			amountSat: AMOUNT
+		});
+		const other = s.reopen().submarine.get(swap.swapIdHex)!;
+		const results = await Promise.allSettled([swap.fund(), other.fund()]);
+		expect(results.map((r) => r.status)).to.have.members([
+			'fulfilled',
+			'rejected'
+		]);
+		expect(s.funder.calls).to.have.length(1);
+	});
+
+	it('can park and resume a run while its wallet has not answered the funding request', async function () {
+		const s = scene({ chainPollMs: 60_000 });
+		const swap = await s.client.submarine.create(s.provider.id, {
+			amountSat: AMOUNT
+		});
+		s.funder.hang = true;
+		const first = swap.run();
+		await waitFor(() => s.funder.calls.length > 0, 'wallet funding request');
+		await swap.stop();
+		expect((await first).fundingAttempt?.label).to.include(swap.swapIdHex);
+		// The lost request succeeded on chain. The restarted handle discovers it.
+		s.funder.hang = false;
+		await s.funder.fund(swap.record().htlcAddress, BigInt(AMOUNT), {
+			label: 'wallet-receipt'
+		});
+		const resumed = swap.run();
+		await waitFor(() => swap.state === 'FUNDING', 'funding recovery');
+		s.provider.pay(s.payer, swap.swapIdHex);
+		swap.poke();
+		expect((await resumed).state).to.equal('SETTLED');
+		expect(
+			s.funder.calls.filter((call) => call.label.includes(swap.swapIdHex))
+		).to.have.length(1);
+	});
+
+	it('refuses to fund a stale provider offer or an open invoice with active HTLCs', async function () {
+		const s = scene();
+		const swap = await s.client.submarine.create(s.provider.id, {
+			amountSat: AMOUNT
+		});
+		s.payer.invoices.get(swap.record().paymentHashHex)!.htlcsInFlight = 1;
+		expect((await failure(swap.fund())).code).to.equal('invoice');
+		s.payer.releaseInvoice(swap.record().paymentHashHex);
+		const doc = JSON.parse(
+			s.storage.loadWalletData(SUBMARINE_SWAP_STORAGE_KEY)!
+		);
+		doc.swaps[swap.swapIdHex].providerExpiresAt =
+			Math.floor(Date.now() / 1000) - 1;
+		s.storage.saveWalletData(SUBMARINE_SWAP_STORAGE_KEY, JSON.stringify(doc));
+		expect(
+			(await failure(s.reopen().submarine.get(swap.swapIdHex)!.fund())).code
+		).to.equal('deadline');
+		expect(s.funder.calls).to.be.empty;
+	});
+
+	it('keeps the funding record when a reported resolution spends another outpoint', async function () {
+		const s = scene();
+		const swap = await confirmed(s);
+		const funding = swap.record().funding!;
+		const claim = s.provider.pay(s.payer, swap.swapIdHex);
+		const claimTxid = s.provider.claim(s.chain, swap.swapIdHex, s.chain.height);
+		s.payer.invoices.get(swap.record().paymentHashHex)!.state = 'open';
+		s.chain.findSpender = async (): Promise<null> => null;
+		s.provider.swaps.get(swap.swapIdHex)!.resolutionTxid = funding.txidHex;
+		await swap.tick();
+		expect(swap.state).to.equal('FUNDED');
+		expect(swap.record().funding).to.deep.equal(funding);
+		s.provider.swaps.get(swap.swapIdHex)!.resolutionTxid = claimTxid;
+		await swap.tick();
+		expect(swap.state).to.equal('SETTLED');
+		expect(swap.record().invoice?.preimageHex).to.equal(claim.toString('hex'));
+	});
+
 	it('discovers a manual funding by script scan, rejects a wrong or short one, and reaches FUNDED at the provider depth', async function () {
 		const s = scene({}, { fundingConfirmations: 2 });
 		const swap = await s.client.submarine.create(s.provider.id, {

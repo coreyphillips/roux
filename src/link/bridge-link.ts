@@ -58,11 +58,13 @@ export class BridgePeerLink implements IPeerLink {
 	private stream: IStreamHandle | null = null;
 	private refreshTimer: NodeJS.Timeout | null = null;
 	private opening: Promise<void> | null = null;
-	private closed = false;
+	private readonly shutdown = new AbortController();
+	private resubscribeTimer?: NodeJS.Timeout;
 
 	constructor(private readonly options: IBridgePeerLinkOptions) {
 		this.ep = {
 			host: options.host,
+			signal: this.shutdown.signal,
 			port: options.port,
 			https: options.https === true,
 			ca: options.ca,
@@ -73,17 +75,18 @@ export class BridgePeerLink implements IPeerLink {
 	}
 
 	async open(): Promise<void> {
-		if (this.closed) throw new Error('link is closed');
-		if (this.nodeId) return;
+		this.shutdown.signal.throwIfAborted();
 		if (this.opening) return this.opening;
+		if (this.nodeId) return;
 		this.opening = (async (): Promise<void> => {
 			const info = await requestJson<{ nodeId: string }>(
 				this.ep,
 				'GET',
 				'/info'
 			);
-			this.nodeId = info.nodeId.toLowerCase();
+			const nodeId = info.nodeId.toLowerCase();
 			await this.refreshPeers();
+			this.shutdown.signal.throwIfAborted();
 			this.subscribe();
 			const every = this.options.peerRefreshMs ?? 10_000;
 			this.refreshTimer = setInterval(() => {
@@ -92,9 +95,13 @@ export class BridgePeerLink implements IPeerLink {
 				);
 			}, every);
 			this.refreshTimer.unref?.();
+			this.nodeId = nodeId;
 		})();
 		try {
 			await this.opening;
+		} catch (err) {
+			this.connected.clear();
+			throw err;
 		} finally {
 			this.opening = null;
 		}
@@ -158,7 +165,12 @@ export class BridgePeerLink implements IPeerLink {
 	}
 
 	async close(): Promise<void> {
-		this.closed = true;
+		if (this.shutdown.signal.aborted) return;
+		this.shutdown.abort(new Error('link is closed'));
+		clearTimeout(this.resubscribeTimer);
+		this.resubscribeTimer = undefined;
+		this.nodeId = null;
+		this.connected.clear();
 		if (this.refreshTimer) clearInterval(this.refreshTimer);
 		this.refreshTimer = null;
 		this.stream?.close();
@@ -174,12 +186,13 @@ export class BridgePeerLink implements IPeerLink {
 			'GET',
 			'/peers'
 		);
+		this.shutdown.signal.throwIfAborted();
 		this.connected.clear();
 		for (const p of res.peers ?? []) this.connected.add(p.toLowerCase());
 	}
 
 	private subscribe(): void {
-		if (this.closed) return;
+		if (this.shutdown.signal.aborted) return;
 		this.stream = streamLines(this.ep, 'GET', '/events', (line) =>
 			this.onLine(line)
 		);
@@ -187,14 +200,15 @@ export class BridgePeerLink implements IPeerLink {
 			.catch((err) => this.log('bridge_events_error', { error: String(err) }))
 			.then(() => {
 				this.stream = null;
-				if (this.closed) return;
+				if (this.shutdown.signal.aborted) return;
 				const delay = this.options.resubscribeDelayMs ?? 2_000;
-				const t = setTimeout(() => this.subscribe(), delay);
-				t.unref?.();
+				this.resubscribeTimer = setTimeout(() => this.subscribe(), delay);
+				this.resubscribeTimer.unref?.();
 			});
 	}
 
 	private onLine(line: string): void {
+		if (this.shutdown.signal.aborted) return;
 		// SSE: `data: {...}`; comment and event-name lines are skipped.
 		if (!line.startsWith('data:')) return;
 		let frame: IBridgeFrame;

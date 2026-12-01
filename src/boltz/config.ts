@@ -83,8 +83,10 @@ export interface IBoltzDaemonConfig {
 		pass: string;
 		wallet?: string;
 	};
-	/** `pubkey@host:port` of the beignet provider. */
+	/** The Beignet provider URI, including Iroh pairing URIs. */
 	provider: string;
+	/** Optional existing standalone peer key in hex, used for Iroh. */
+	peerKeyFile?: string;
 	storePath: string;
 	routingFeeLimitPpm?: number;
 	policy: Partial<ISwapClientPolicy>;
@@ -105,7 +107,8 @@ Usage: roux-boltzd [options]
       --rpc.no-tls             serve plaintext
       --rpc.no-macaroons       no authentication
       --rpc.password <pw>      password authentication instead of macaroons
-      --roux.provider <uri>    beignet provider, pubkey@host:port
+      --roux.provider <uri>    Beignet provider TCP or Iroh URI
+      --roux.peer-key-file <file>  existing Iroh peer key file (32-byte hex)
       --roux.store <file>      swap store (default <datadir>/roux-swaps.json)
   -h, --help                   this text
   -v, --version                print the version
@@ -384,6 +387,7 @@ export function loadBoltzDaemonConfig(
 			typeof SWAP_DEFAULT_POLICY[name] === 'bigint' ? BigInt(v) : v;
 	}
 
+	const peerKeyFile = flag('roux.peer-key-file') ?? str(roux, 'peerKeyFile');
 	return {
 		dataDir,
 		configFile,
@@ -394,6 +398,7 @@ export function loadBoltzDaemonConfig(
 		cln,
 		bitcoind,
 		provider,
+		peerKeyFile: peerKeyFile ? x(peerKeyFile) : undefined,
 		storePath: x(
 			flag('roux.store') ??
 				str(roux, 'store') ??

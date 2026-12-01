@@ -133,7 +133,6 @@ describe('JIT inbound liquidity for a real LND node (docker)', function () {
 				maxClientFundingSats: 5_000_000n
 			}
 		});
-		lsp.on('error', () => {});
 		lsp.on('node:error', () => {});
 		port = await freePort();
 		await lsp.listen(port, '0.0.0.0');

@@ -16,6 +16,7 @@ import { FakeProvider } from '../swaps/fake-provider';
 import { linkPair } from '../swaps/fake-link';
 import { MockChain } from '../swaps/mock-chain';
 import { FakePayer } from '../swaps/fake-payer';
+import { waitFor } from '../helpers';
 
 interface IScene {
 	client: SwapClient;
@@ -76,6 +77,92 @@ function stored(s: IScene, swapIdHex: string): IReverseSwapRecord {
 }
 
 describe('ReverseSwap lifecycle', function () {
+	it('checks payment parameters and the persisted invoice expiry before contacting the wallet', async function () {
+		const s = scene();
+		const swap = await s.client.reverse.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		expect(() => swap.pay({ maxFeeSat: -1n })).to.throw(/maxFeeSat/);
+		const doc = JSON.parse(s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)!);
+		doc.swaps[swap.swapIdHex].invoiceExpiresAt =
+			Math.floor(Date.now() / 1000) - 1;
+		s.storage.saveWalletData(REVERSE_SWAP_STORAGE_KEY, JSON.stringify(doc));
+		expect(() => s.reopen().reverse.get(swap.swapIdHex)!.pay()).to.throw(
+			/expired/
+		);
+		expect(s.payer.calls).to.be.empty;
+		expect(stored(s, swap.swapIdHex).state).to.equal('CREATED');
+	});
+
+	it('can stop and restart the same handle while adopting an existing payment', async function () {
+		const s = scene({ chainPollMs: 60_000 });
+		const swap = await s.client.reverse.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		s.payer.status.set(swap.record().paymentHashHex, { status: 'pending' });
+		const first = swap.run();
+		await waitFor(
+			() => swap.state === 'PAYING',
+			'adoption of the existing payment'
+		);
+		await swap.stop();
+		expect((await first).state).to.equal('PAYING');
+		expect(s.payer.calls).to.be.empty;
+		s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		const resumed = swap.run();
+		await waitFor(() => swap.state === 'CLAIM_BROADCAST', 'the resumed claim');
+		s.chain.mine(1);
+		swap.poke();
+		expect((await resumed).state).to.equal('CLAIMED');
+		expect(s.payer.calls).to.be.empty;
+	});
+
+	it('holds an unresolved swap open until a confirmed transaction spends the funding outpoint', async function () {
+		const s = scene();
+		const swap = await started(s);
+		const funding = s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		await swap.tick();
+		s.chain.evict(swap.record().claim!.attempts[0].txidHex);
+		s.chain.height = swap.record().refundHeight + 1;
+		const refund = s.provider.refund(s.chain, swap.swapIdHex);
+		s.chain.findSpender = async (): Promise<null> => null;
+		s.provider.swaps.get(swap.swapIdHex)!.resolutionTxid = funding;
+		await swap.tick();
+		expect(swap.state).to.equal('CLAIM_BROADCAST');
+		// The provider then reports the correct mempool transaction.
+		for (const attempt of swap.record().claim!.attempts)
+			s.chain.evict(attempt.txidHex);
+		s.provider.swaps.get(swap.swapIdHex)!.resolutionTxid = refund;
+		await swap.tick();
+		expect(swap.state).to.equal('CLAIM_BROADCAST');
+		for (const attempt of swap.record().claim!.attempts)
+			s.chain.evict(attempt.txidHex);
+		s.chain.mine(1);
+		await swap.tick();
+		expect(swap.state).to.equal('EXPIRED');
+		expect(swap.record().resolution?.txidHex).to.equal(refund);
+	});
+
+	it('isolates returned payment records and retains records created by a second client', async function () {
+		const s = scene();
+		const other = s.reopen();
+		expect(other.reverse.list()).to.be.empty;
+		const first = await started(s);
+		first.record().payment!.external = true;
+		const second = await other.reverse.create(s.provider.id, {
+			amountSat: 70_000
+		});
+		await first.tick();
+		expect(
+			s
+				.reopen()
+				.reverse.list()
+				.map((swap) => swap.swapIdHex)
+		).to.have.members([first.swapIdHex, second.swapIdHex]);
+		expect(stored(s, first.swapIdHex).payment?.external).to.equal(undefined);
+		expect(s.payer.tracked).to.include(first.record().paymentHashHex);
+	});
+
 	it('takes the funding from the provider status hint only after verifying it on chain', async function () {
 		const s = scene();
 		const swap = await started(s);
@@ -119,6 +206,17 @@ describe('ReverseSwap lifecycle', function () {
 		s.provider.knobs.silent = true;
 		await swap.tick();
 		expect(swap.record().funding).to.not.equal(undefined);
+	});
+
+	it('finds the funding by script when the provider still reports an older outpoint', async function () {
+		const s = scene();
+		const swap = await started(s);
+		const old = s.provider.fund(s.chain, swap.swapIdHex);
+		s.chain.evict(old);
+		const replacement = s.provider.fund(s.chain, swap.swapIdHex);
+		s.provider.swaps.get(swap.swapIdHex)!.fundingTxid = old;
+		await swap.tick();
+		expect(swap.record().funding?.txidHex).to.equal(replacement);
 	});
 
 	it('claims to the destination with the policy fee, persisting the attempt before broadcast', async function () {

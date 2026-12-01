@@ -233,7 +233,7 @@ describe("reverse swap: roux against beignet's real provider engine over Noise T
 			'swap:funded',
 			'swap:claimed',
 			'swap:settled'
-		]) {
+		] as const) {
 			engine.on(evt, () => events.push(evt));
 		}
 		await engine.start();

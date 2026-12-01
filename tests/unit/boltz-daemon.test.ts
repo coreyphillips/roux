@@ -721,6 +721,65 @@ describe('roux-boltzd over gRPC', function () {
 			}
 		});
 
+		it('rejects an invalid RPC configuration before opening the node or resuming swaps', async function () {
+			const config = daemonConfig(
+				fs.mkdtempSync(path.join(os.tmpdir(), 'roux-boltzd-'))
+			);
+			config.rpc.host = '0.0.0.0';
+			const logs: string[] = [];
+			let opened = false;
+			s.client.open = async (): Promise<void> => {
+				opened = true;
+			};
+			await startBoltzDaemon(config, {
+				client: s.client,
+				chain: s.chain,
+				log: (action) => logs.push(action)
+			}).then(
+				() => expect.fail('expected a TLS error'),
+				(err: Error) => expect(err.message).to.include('no TLS certificate')
+			);
+			expect(opened).to.equal(false);
+			expect(logs).not.to.include('boltz_swaps_resumed');
+		});
+
+		it('waits for a slow resume retry on shutdown and never overlaps retries', async function () {
+			const config = daemonConfig(
+				fs.mkdtempSync(path.join(os.tmpdir(), 'roux-boltzd-'))
+			);
+			let release!: () => void;
+			const slow = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let attempts = 0;
+			s.client.swaps.reverse.resume = async (): Promise<never> => {
+				if (++attempts > 1) await slow;
+				throw new Error('chain unavailable');
+			};
+			const daemon = await startBoltzDaemon(config, {
+				client: s.client,
+				chain: s.chain,
+				resumeRetryMs: 5
+			});
+			try {
+				await waitFor(() => attempts >= 2, 'a retry starts');
+				let stopped = false;
+				const closing = daemon.close().then(() => {
+					stopped = true;
+				});
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				expect(attempts).to.equal(2);
+				expect(stopped).to.equal(false);
+				release();
+				await closing;
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				expect(attempts).to.equal(2);
+			} finally {
+				release();
+				await daemon.close();
+			}
+		});
+
 		it('retries a resume the chain was down for, so no swap is left unattended', async function () {
 			// A funded swap the provider never pays, left by a previous run.
 			const created = await s.call<CreateSwapResponse>('CreateSwap', {

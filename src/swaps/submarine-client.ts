@@ -20,12 +20,18 @@ import {
 	RouxNetwork,
 	Sats,
 	assertPubkeyHex,
-	toBeignetNetwork,
-	toSats
+	toBeignetNetwork
 } from '../types';
 import { exchange } from '../link/exchange';
+import { deliverIsolated } from '../link/types';
 import { EphemeralStorageError, MemoryStorage } from '../storage';
 import { SubmarineSwapStore } from './store';
+import {
+	requestSwapQuote,
+	swapFeeCeiling,
+	swapSats,
+	swapTimeoutError
+} from './request';
 import { SubmarineSwap } from './submarine';
 import {
 	assertNativeSegwit,
@@ -39,7 +45,7 @@ import {
 	ISubmarineSwapRecord,
 	ISwapChain,
 	ISwapClientPolicy,
-	ISwapLightningPayer,
+	ISwapInvoiceSource,
 	SwapError,
 	isTerminalSubmarineSwapState
 } from './types';
@@ -48,7 +54,8 @@ export interface ISubmarineSwapCreateParams {
 	/** On-chain amount to lock (sat); the invoice is this minus the fee. */
 	amountSat: Sats;
 	/**
-	 * A bolt11 of the host's own node for exactly the quoted invoice amount.
+	 * A bolt11 of the host's own node for the quoted invoice amount. The
+	 * fee may include up to submarineFeeSlackSat in whole satoshis.
 	 * Omitted, the payer mints one.
 	 */
 	invoice?: string;
@@ -86,13 +93,11 @@ export class SubmarineSwapClient {
 		this.store = new SubmarineSwapStore(options.storage ?? new MemoryStorage());
 	}
 
-	private deps(): { payer: ISwapLightningPayer; chain: ISwapChain } {
+	private deps(): { payer: ISwapInvoiceSource; chain: ISwapChain } {
+		const source = this.options.invoiceSource ?? this.options.payer;
 		const missing = [
-			!this.options.payer
-				? 'payer (LndPayer, ClnPayer or your own ISwapLightningPayer)'
-				: null,
-			this.options.payer && !this.options.payer.lookupInvoice
-				? 'a payer that looks invoices up (lookupInvoice)'
+			!source?.lookupInvoice
+				? 'an invoiceSource or payer with lookupInvoice (LndPayer, ClnPayer or your own ISwapInvoiceSource)'
 				: null,
 			!this.options.chain
 				? 'chain (BitcoinCoreChain, ElectrumChain or your own ISwapChain)'
@@ -104,10 +109,16 @@ export class SubmarineSwapClient {
 				'not_configured'
 			);
 		}
-		return { payer: this.options.payer!, chain: this.options.chain! };
+		return { payer: source as ISwapInvoiceSource, chain: this.options.chain! };
 	}
 
 	private wrap(record: ISubmarineSwapRecord): SubmarineSwap {
+		if (record.network !== this.options.network) {
+			throw new SwapError(
+				`swap ${record.swapIdHex} belongs to ${record.network}, client uses ${this.options.network}`,
+				'storage'
+			);
+		}
 		const existing = this.live.get(record.swapIdHex);
 		if (existing) return existing;
 		const { payer, chain } = this.deps();
@@ -119,9 +130,13 @@ export class SubmarineSwapClient {
 			store: this.store,
 			policy: this.policy,
 			log: this.log,
-			notify: (change) => {
-				for (const cb of this.listeners) cb(change);
-			}
+			notify: (change): void =>
+				deliverIsolated(this.listeners, change, (err) =>
+					this.log('swap_listener_failed', {
+						swapId: change.swapIdHex,
+						error: String(err)
+					})
+				)
 		});
 		this.live.set(record.swapIdHex, swap);
 		return swap;
@@ -147,22 +162,21 @@ export class SubmarineSwapClient {
 	): Promise<SubmarineSwap> {
 		const peer = assertPubkeyHex(providerPubkeyHex, 'provider pubkey');
 		const { payer, chain } = this.deps();
-		if (this.options.refuseEphemeralStorage) {
+		if (this.options.refuseEphemeralStorage ?? !this.options.storage) {
 			throw new EphemeralStorageError('a submarine swap (its refund key)');
 		}
-		const amountSat = toSats(params.amountSat, 'amountSat');
+		const amountSat = swapSats(params.amountSat, 'amountSat');
 		if (amountSat <= 0n)
 			throw new SwapError('amountSat must be positive', 'policy');
-		const maxTotalFeeSat =
-			params.maxTotalFeeSat !== undefined
-				? toSats(params.maxTotalFeeSat, 'maxTotalFeeSat')
-				: amountSat / 33n + 1_000n;
-		const refundKey = params.refundKey ?? crypto.randomBytes(32);
+		const maxTotalFeeSat = swapFeeCeiling(amountSat, params.maxTotalFeeSat);
+		const refundKey = params.refundKey
+			? Buffer.from(params.refundKey)
+			: crypto.randomBytes(32);
 		if (!bcrypto.isValidPrivateKey(refundKey))
 			throw new SwapError('refundKey is not a valid scalar', 'policy');
 		const refundPubkey = bcrypto.getPublicKey(refundKey);
 		const currentHeight = await chain.currentHeight();
-		if (!(currentHeight > 0))
+		if (!Number.isSafeInteger(currentHeight) || currentHeight < 1)
 			throw new SwapError('chain height unknown', 'not_configured');
 		const timeoutMs = params.timeoutMs ?? this.policy.replyTimeoutMs;
 
@@ -170,21 +184,13 @@ export class SubmarineSwapClient {
 		// use; the invoice is minted for the amount minus that fee plus a
 		// little slack so a fee estimate that moved between the two calls
 		// cannot refuse the create.
-		const quoteId = crypto.randomBytes(8);
-		const q = await exchange(this.options.link, {
-			peerHex: peer,
-			requestSubtype: message.BeignetCustomSubtype.SWAP_QUOTE_REQUEST,
-			requestPayload: swaps.encodeSwapQuoteRequest({
-				requestId: quoteId,
-				direction: swaps.SwapWireDirection.SUBMARINE,
-				amountSat
-			}),
-			replySubtype: message.BeignetCustomSubtype.SWAP_QUOTE,
-			requestId: quoteId,
-			decode: swaps.decodeSwapQuote,
-			timeoutMs,
-			timeoutMessage: 'provider did not answer the swap quote'
-		});
+		const q = await requestSwapQuote(
+			this.options.link,
+			peer,
+			swaps.SwapWireDirection.SUBMARINE,
+			amountSat,
+			timeoutMs
+		);
 		if (!q.accepted) {
 			throw new SwapError(
 				`provider declined the quote: ${
@@ -193,10 +199,56 @@ export class SubmarineSwapClient {
 				'provider_declined'
 			);
 		}
-		const totalFeeSat = q.totalFeeSat + this.policy.submarineFeeSlackSat;
+		if (q.refundDeltaBlocks < this.policy.minRefundDeltaBlocks) {
+			throw new SwapError(
+				'quoted refund window is below the policy minimum',
+				'refund_too_soon'
+			);
+		}
+		if (q.refundDeltaBlocks > this.policy.maxRefundDeltaBlocks) {
+			throw new SwapError(
+				'quoted refund window exceeds the policy maximum',
+				'refund_too_late'
+			);
+		}
+		if (
+			q.fundingConfirmations < 1 ||
+			q.fundingConfirmations > this.policy.maxProviderFundingConfirmations
+		) {
+			throw new SwapError(
+				'quoted funding confirmations are outside policy',
+				'policy'
+			);
+		}
+		const maximumOfferedFee = q.totalFeeSat + this.policy.submarineFeeSlackSat;
+		const supplied =
+			params.invoice !== undefined
+				? decodeSuppliedInvoice(params.invoice)
+				: undefined;
+		let totalFeeSat = maximumOfferedFee;
+		if (supplied) {
+			const invoiceMsat = supplied.amountMsat;
+			if (
+				invoiceMsat === undefined ||
+				invoiceMsat <= 0n ||
+				invoiceMsat % 1000n !== 0n
+			) {
+				throw new SwapError(
+					'invoice must specify a positive whole-satoshi amount',
+					'invoice'
+				);
+			}
+			totalFeeSat = amountSat - invoiceMsat / 1000n;
+			if (totalFeeSat < q.totalFeeSat || totalFeeSat > maximumOfferedFee) {
+				throw new SwapError(
+					`invoice must leave a fee between ${q.totalFeeSat} and ${maximumOfferedFee} sat`,
+					'invoice'
+				);
+			}
+		}
 		if (totalFeeSat > maxTotalFeeSat) {
 			throw new SwapError(
-				`fee ${totalFeeSat} sat (quoted ${q.totalFeeSat} plus slack) exceeds the ${maxTotalFeeSat} sat ceiling`,
+				`fee ${totalFeeSat} sat (provider quoted ${q.totalFeeSat}) exceeds the ${maxTotalFeeSat} sat ceiling`,
 				'fee'
 			);
 		}
@@ -205,6 +257,20 @@ export class SubmarineSwapClient {
 		}
 		const invoiceAmountMsat = (amountSat - totalFeeSat) * 1000n;
 
+		let destination: Buffer;
+		if (params.refundDestinationScript) {
+			destination = assertNativeSegwit(params.refundDestinationScript);
+		} else if (this.options.destination) {
+			destination = assertNativeSegwit(await this.options.destination());
+		} else if (payer.newDestinationScript) {
+			destination = assertNativeSegwit(await payer.newDestinationScript());
+		} else {
+			throw new SwapError(
+				'no refund destination: pass refundDestinationScript or an invoice source that hands out addresses',
+				'destination'
+			);
+		}
+
 		// The invoice: supplied and checked, or minted. Its final CLTV must
 		// fit the window the quote describes, judged before anything is
 		// minted or sent.
@@ -212,16 +278,10 @@ export class SubmarineSwapClient {
 		let paymentHash: Buffer;
 		let invoiceFinalCltv: number;
 		let invoiceSource: ISubmarineSwapRecord['invoiceSource'];
-		if (params.invoice) {
-			const decoded = decodeSuppliedInvoice(params.invoice);
+		if (supplied) {
+			const decoded = supplied;
 			if (decoded.network !== toBeignetNetwork(this.options.network)) {
 				throw new SwapError('invoice is for another network', 'invoice');
-			}
-			if (decoded.amountMsat !== invoiceAmountMsat) {
-				throw new SwapError(
-					`invoice must be for exactly ${invoiceAmountMsat} msat (amount minus the ${totalFeeSat} sat fee), not ${decoded.amountMsat}`,
-					'invoice'
-				);
 			}
 			if (
 				decoded.expiresAt * 1000 - Date.now() <
@@ -238,21 +298,21 @@ export class SubmarineSwapClient {
 					'state'
 				);
 			}
-			const known = await payer.lookupInvoice!(decoded.paymentHash);
+			const known = await payer.lookupInvoice(decoded.paymentHash);
 			if (known.state !== 'open') {
 				throw new SwapError(
 					`the node reports the invoice as ${known.state}; only an open invoice of this node can be swapped`,
 					'invoice'
 				);
 			}
-			bolt11 = params.invoice;
+			bolt11 = params.invoice!;
 			paymentHash = decoded.paymentHash;
 			invoiceFinalCltv = decoded.minFinalCltvExpiry;
 			invoiceSource = 'supplied';
 		} else {
 			if (!payer.createInvoice) {
 				throw new SwapError(
-					'the payer cannot mint invoices (createInvoice); pass `invoice` instead',
+					'the invoice source must implement createInvoice or receive a supplied invoice',
 					'not_configured'
 				);
 			}
@@ -277,17 +337,24 @@ export class SubmarineSwapClient {
 			bolt11 = minted.bolt11;
 			paymentHash = minted.paymentHash;
 			invoiceSource = 'minted';
-			const decoded = decodeSuppliedInvoice(bolt11);
-			if (
-				!decoded.paymentHash.equals(paymentHash) ||
-				decoded.amountMsat !== invoiceAmountMsat
-			) {
-				throw new SwapError(
-					'the node minted an invoice that does not match what was asked',
-					'invoice'
-				);
+			try {
+				const decoded = decodeSuppliedInvoice(bolt11);
+				if (
+					!decoded.paymentHash.equals(paymentHash) ||
+					decoded.amountMsat !== invoiceAmountMsat ||
+					decoded.network !== toBeignetNetwork(this.options.network) ||
+					decoded.expiresAt * 1000 - Date.now() < q.invoiceExpirySeconds * 1000
+				) {
+					throw new SwapError(
+						'the node minted an invoice with the wrong hash, amount, network or expiry',
+						'invoice'
+					);
+				}
+				invoiceFinalCltv = decoded.minFinalCltvExpiry;
+			} catch (err) {
+				this.orphaned(bolt11, invoiceSource, String(err));
+				throw err;
 			}
-			invoiceFinalCltv = decoded.minFinalCltvExpiry;
 		}
 		const fit = submarineCltvProblem({
 			currentHeight,
@@ -321,7 +388,8 @@ export class SubmarineSwapClient {
 				requestId,
 				decode: swaps.decodeSwapSubmarineCreateAck,
 				timeoutMs,
-				timeoutMessage: 'provider did not answer the submarine create'
+				timeoutMessage: 'provider did not answer the submarine create',
+				timeoutError: swapTimeoutError
 			});
 		} catch (err) {
 			this.orphaned(bolt11, invoiceSource, String(err));
@@ -337,6 +405,12 @@ export class SubmarineSwapClient {
 				policy: this.policy,
 				maxTotalFeeSat
 			});
+			if (Date.now() >= terms.expiresAt * 1000) {
+				throw new SwapError(
+					'provider returned an expired funding offer',
+					'deadline'
+				);
+			}
 		} catch (err) {
 			this.log('swap_ack_rejected', {
 				provider: peer,
@@ -349,19 +423,6 @@ export class SubmarineSwapClient {
 				err instanceof Error ? err.message : String(err)
 			);
 			throw err;
-		}
-		let destination: Buffer;
-		if (params.refundDestinationScript) {
-			destination = assertNativeSegwit(params.refundDestinationScript);
-		} else if (this.options.destination) {
-			destination = assertNativeSegwit(await this.options.destination());
-		} else if (payer.newDestinationScript) {
-			destination = assertNativeSegwit(await payer.newDestinationScript());
-		} else {
-			throw new SwapError(
-				'no refund destination: pass refundDestinationScript or a payer that hands out addresses',
-				'destination'
-			);
 		}
 		const record: ISubmarineSwapRecord = {
 			version: 1,
@@ -392,7 +453,7 @@ export class SubmarineSwapClient {
 			state: 'CREATED',
 			updatedAt: Date.now()
 		};
-		const stored = this.store.upsert(record);
+		const stored = this.store.insert(record);
 		this.log('swap_created', {
 			swapId: stored.swapIdHex,
 			direction: 'submarine',
@@ -451,8 +512,8 @@ export class SubmarineSwapClient {
 				report.terminal++;
 				continue;
 			}
-			const swap = this.wrap(record);
 			try {
+				const swap = this.wrap(record);
 				// A pass first: the invoice may have settled, a funding may be
 				// found (attempt txid, wallet, script scan), a refund may be due.
 				await swap.tick();
@@ -472,14 +533,19 @@ export class SubmarineSwapClient {
 							continue;
 						}
 						if (opts.fund && this.options.funder) {
-							swap.fund().catch(() => undefined);
+							await swap.fund();
 						} else {
 							report.needsFunding.push(swap);
 						}
 					}
 				}
 				if (opts.run && !isTerminalSubmarineSwapState(swap.state))
-					void swap.run({ fund: false });
+					swap.run({ fund: false }).catch((err) =>
+						this.log('swap_run_failed', {
+							swapId: record.swapIdHex,
+							error: String(err)
+						})
+					);
 				report.resumed.push(swap);
 			} catch (err) {
 				report.errors.push({

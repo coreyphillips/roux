@@ -41,6 +41,7 @@ import { IPeerLink } from '../link/types';
 import { exchange } from '../link/exchange';
 import { ReverseSwapStore } from './store';
 import { claimFeeForRate, bumpedFeeRate, replacementFloor } from './fees';
+import { inlineReverseSwapSecrets, reverseSwapSecrets } from './secrets';
 import { isRefundWitness, verifyFundingOutput } from './verify';
 import {
 	IReverseSwapChange,
@@ -49,6 +50,7 @@ import {
 	ISwapClientPolicy,
 	ISwapLightningPayer,
 	ISwapPaymentStatus,
+	ISwapSecretProvider,
 	SwapError,
 	isTerminalReverseSwapState
 } from './types';
@@ -60,6 +62,8 @@ export interface IReverseSwapDeps {
 	store: ReverseSwapStore;
 	policy: ISwapClientPolicy;
 	log: RouxLog;
+	/** Derives the claim key and preimage when the record does not hold them. */
+	secrets?: ISwapSecretProvider;
 	/** Told after every persisted state change. */
 	notify?: (change: IReverseSwapChange) => void;
 }
@@ -79,6 +83,8 @@ export class ReverseSwap {
 	private running: Promise<IReverseSwapRecord> | null = null;
 	private ticking: Promise<void> | null = null;
 	private paying: Promise<ISwapPaymentStatus> | null = null;
+	private externalHandoff: { done: Promise<void>; cancel(): void } | null =
+		null;
 	private claiming: Promise<string> | null = null;
 
 	constructor(
@@ -161,6 +167,34 @@ export class ReverseSwap {
 	 * node", never a payment the record knows nothing about.
 	 */
 	pay(opts: { maxFeeSat?: bigint } = {}): Promise<ISwapPaymentStatus> {
+		if (this.externalHandoff)
+			throw new SwapError(
+				'this swap is being handed to an external payer',
+				'state'
+			);
+		if (this.paying) return this.paying;
+		if (this.rec.secrets === undefined) {
+			inlineReverseSwapSecrets(this.rec);
+			return this.payVerified(opts);
+		}
+		// Check the wallet before paying a hold invoice we must be able to claim.
+		this.paying = reverseSwapSecrets(this.rec, this.deps.secrets).then(
+			() => {
+				this.paying = null;
+				if (this.stopped) throw new SwapError('swap is stopped', 'state');
+				return this.payVerified(opts);
+			},
+			(err) => {
+				this.paying = null;
+				throw err;
+			}
+		);
+		return this.paying;
+	}
+
+	private payVerified(opts: {
+		maxFeeSat?: bigint;
+	}): Promise<ISwapPaymentStatus> {
 		if (this.paying) return this.paying;
 		if (this.rec.state !== 'CREATED' && this.rec.state !== 'PAYING') {
 			throw new SwapError(`cannot pay a swap in ${this.rec.state}`, 'state');
@@ -221,19 +255,66 @@ export class ReverseSwap {
 	}
 
 	/**
-	 * Someone else pays the invoice (another wallet, another node): the
-	 * payer is never asked, and the swap follows the chain alone. The
-	 * provider funds only once its hold invoice is paid in full, so a
-	 * verified funding is the payment's proof; nothing funded past the
-	 * refund height, the swap is over.
+	 * Verify that this wallet can claim, then mark the invoice for payment
+	 * by another wallet or node. Await this before handing out the invoice.
+	 * Inline records are verified and marked synchronously. With an external
+	 * payer the swap follows the chain for proof of funding.
 	 */
-	expectExternalPayment(): void {
-		if (this.rec.state !== 'CREATED' || this.paying) {
+	expectExternalPayment(): Promise<void> {
+		if (this.externalHandoff) return this.externalHandoff.done;
+		if (
+			this.running ||
+			this.paying ||
+			this.rec.state !== 'CREATED' ||
+			this.stopped
+		) {
 			throw new SwapError(
 				`cannot hand a swap in ${this.rec.state} to an external payer`,
 				'state'
 			);
 		}
+		if (this.rec.secrets === undefined) {
+			inlineReverseSwapSecrets(this.rec);
+			this.markExternalPayment();
+			return Promise.resolve();
+		}
+		const controller = new AbortController();
+		const stopped = new Promise<never>((_, reject) => {
+			controller.signal.addEventListener(
+				'abort',
+				() => reject(controller.signal.reason),
+				{ once: true }
+			);
+		});
+		const done: Promise<void> = Promise.race([
+			reverseSwapSecrets(this.rec, this.deps.secrets),
+			stopped
+		])
+			.then(() => {
+				controller.signal.throwIfAborted();
+				this.markExternalPayment();
+			})
+			.finally(() => {
+				if (this.externalHandoff?.done === done) this.externalHandoff = null;
+			});
+		this.externalHandoff = {
+			done,
+			cancel: () =>
+				controller.abort(
+					new SwapError('external payment handoff was stopped', 'state')
+				)
+		};
+		return done;
+	}
+
+	private markExternalPayment(): void {
+		if (this.rec.state !== 'CREATED')
+			throw new SwapError(
+				`cannot hand a swap in ${this.rec.state} to an external payer`,
+				'state'
+			);
+		if (Date.now() >= this.rec.invoiceExpiresAt * 1000)
+			throw new SwapError('the swap invoice has expired', 'deadline');
 		this.persist({
 			state: 'PAYING',
 			payment: { startedAt: Date.now(), status: 'pending', external: true }
@@ -282,11 +363,19 @@ export class ReverseSwap {
 			startedAt: Date.now(),
 			status: 'pending' as const
 		};
+		const receipt =
+			status.status === 'succeeded' &&
+			Buffer.isBuffer(status.preimage) &&
+			status.preimage.length === 32 &&
+			crypto.createHash('sha256').update(status.preimage).digest('hex') ===
+				this.rec.paymentHashHex
+				? status.preimage.toString('hex')
+				: undefined;
 		this.persist({
 			payment: {
 				...current,
 				status: status.status,
-				preimageHex: status.preimage?.toString('hex') ?? current.preimageHex,
+				preimageHex: receipt ?? current.preimageHex,
 				failureReason: status.failureReason ?? current.failureReason
 			}
 		});
@@ -312,14 +401,7 @@ export class ReverseSwap {
 
 		if (this.rec.state === 'FUNDED') {
 			if (this.pastClaimDeadline(tip)) {
-				if (!this.rec.claimDeadlinePassedAt) {
-					this.persist({ claimDeadlinePassedAt: Date.now() });
-					this.deps.log('swap_claim_deadline_passed', {
-						swapId: this.rec.swapIdHex,
-						tip,
-						refundHeight: this.rec.refundHeight
-					});
-				}
+				this.recordClaimDeadline(tip);
 				return;
 			}
 			await this.claim();
@@ -454,7 +536,16 @@ export class ReverseSwap {
 			});
 			return false;
 		}
+		// A previous claim may refer to a funding outpoint lost in a reorg.
+		// Retain its txid for reconciliation and build against the verified
+		// replacement. Until publication is known, the confirmation floor applies.
+		const state = this.rec.claim
+			? this.claimPublished()
+				? 'FUNDED'
+				: 'PAYING'
+			: this.rec.state;
 		this.persist({
+			state,
 			funding: {
 				txidHex: c.txidHex,
 				vout: c.vout,
@@ -625,12 +716,27 @@ export class ReverseSwap {
 		});
 	}
 
-	/** True once the first disclosure would race the provider's refund. */
+	private claimPublished(): boolean {
+		return (
+			this.rec.claim?.attempts.some((a) => a.broadcastAt !== undefined) ?? false
+		);
+	}
+
 	private pastClaimDeadline(tip: number): boolean {
 		return (
-			!this.rec.claim &&
+			!this.claimPublished() &&
 			tip >= this.rec.refundHeight - this.deps.policy.claimSafetyBlocks
 		);
+	}
+
+	private recordClaimDeadline(tip: number): void {
+		if (this.rec.claimDeadlinePassedAt) return;
+		this.persist({ claimDeadlinePassedAt: Date.now() });
+		this.deps.log('swap_claim_deadline_passed', {
+			swapId: this.rec.swapIdHex,
+			tip,
+			refundHeight: this.rec.refundHeight
+		});
 	}
 
 	/**
@@ -654,9 +760,9 @@ export class ReverseSwap {
 		if (!funding) {
 			throw new SwapError('no funding is recorded for this swap', 'state');
 		}
-		// Preparation first: the funding bytes, the fee estimate and the
-		// signed claim. Every one of these awaits a backend, and the world
-		// moves while they do.
+		// Preparation first: the funding bytes, the fee estimate, the secrets
+		// and the signed claim. Every one of these awaits a backend, and the
+		// world moves while they do.
 		const raw = await this.deps.chain.getTransaction(
 			funding.txidHex,
 			funding.confirmedHeight
@@ -670,32 +776,60 @@ export class ReverseSwap {
 			opts.feeRateSatPerVb ??
 			(await this.deps.chain.estimateFeeRateSatPerVb?.(2)) ??
 			this.deps.policy.defaultFeeRateSatPerVb;
-		const built = claimFeeForRate(
-			(feeSat) =>
-				swaps.buildSwapClaimTx({
-					htlc: this.htlc(),
-					fundingTransaction: bitcoin.Transaction.fromBuffer(raw),
-					outputIndex: funding.vout,
-					destinationScript: Buffer.from(this.rec.destinationScriptHex, 'hex'),
-					feeSatoshis: feeSat,
-					privateKey: Buffer.from(this.rec.claimPrivkeyHex, 'hex'),
-					preimage: Buffer.from(this.rec.preimageHex, 'hex')
-				}),
-			rate,
-			this.deps.policy
+		const build = await this.claimBuilder(raw, funding.vout);
+		const built = claimFeeForRate(build, rate, this.deps.policy);
+		const tip = await this.checkClaimWindow(raw, funding);
+		const rawHex = built.tx.toHex();
+		const attempt = {
+			txidHex: built.tx.getId(),
+			rawHex: this.rec.secrets === undefined ? rawHex : undefined,
+			feeSat: built.feeSat.toString(),
+			feeRateSatPerVb: built.feeRateSatPerVb,
+			builtAt: Date.now()
+		};
+		const previous = this.rec.claim?.attempts ?? [];
+		this.persist({
+			state: 'CLAIM_BROADCAST',
+			claim: {
+				attempts:
+					previous.at(-1)?.txidHex === attempt.txidHex
+						? previous
+						: [...previous, attempt]
+			}
+		});
+		await this.broadcastLatest(tip, rawHex);
+		return attempt.txidHex;
+	}
+
+	private async claimBuilder(
+		raw: Buffer,
+		outputIndex: number
+	): Promise<(fee: bigint) => bitcoin.Transaction> {
+		const htlc = this.htlc();
+		const fundingTransaction = bitcoin.Transaction.fromBuffer(raw);
+		const destinationScript = Buffer.from(this.rec.destinationScriptHex, 'hex');
+		const { privateKey, preimage } = await reverseSwapSecrets(
+			this.rec,
+			this.deps.secrets
 		);
-		// The judgement last, against the chain as it is now, with nothing
-		// awaited between it and the persist + broadcast below except the
-		// broadcast itself: the deadline and the exact, unspent, confirmed
-		// output are what make the first disclosure of the preimage safe.
-		const tip = await this.deps.chain.currentHeight();
-		if (this.pastClaimDeadline(tip)) {
-			throw new SwapError(
-				`claim deadline passed: tip ${tip}, refund height ${this.rec.refundHeight}`,
-				'deadline'
-			);
-		}
-		if (!this.rec.claim) {
+		return (feeSatoshis) =>
+			swaps.buildSwapClaimTx({
+				htlc,
+				fundingTransaction,
+				outputIndex,
+				destinationScript,
+				feeSatoshis,
+				privateKey,
+				preimage
+			});
+	}
+
+	/** A prepared attempt may have never reached a node. Recheck before its first disclosure. */
+	private async checkClaimWindow(
+		raw: Buffer,
+		funding: NonNullable<IReverseSwapRecord['funding']>
+	): Promise<number> {
+		if (!this.claimPublished()) {
 			const output = await this.deps.chain.getOutput(
 				funding.txidHex,
 				funding.vout
@@ -717,10 +851,11 @@ export class ReverseSwap {
 				);
 			}
 			if (output.confirmations < this.deps.policy.minFundingConfirmations) {
-				this.persist({
-					state: 'PAYING',
-					funding: { ...funding, confirmedHeight: undefined }
-				});
+				if (!this.rec.claim)
+					this.persist({
+						state: 'PAYING',
+						funding: { ...funding, confirmedHeight: undefined }
+					});
 				this.deps.log('swap_funding_demoted', {
 					swapId: this.rec.swapIdHex,
 					confirmations: output.confirmations,
@@ -732,50 +867,86 @@ export class ReverseSwap {
 				);
 			}
 		}
-		const attempt = {
-			txidHex: built.tx.getId(),
-			rawHex: built.tx.toHex(),
-			feeSat: built.feeSat.toString(),
-			feeRateSatPerVb: built.feeRateSatPerVb,
-			builtAt: Date.now()
-		};
-		// Persisted BEFORE broadcast: a crash after the send still knows the bytes.
-		this.persist({
-			state: 'CLAIM_BROADCAST',
-			claim: { attempts: [...(this.rec.claim?.attempts ?? []), attempt] }
-		});
-		await this.broadcastLatest(tip);
-		return attempt.txidHex;
+		const tip = await this.deps.chain.currentHeight();
+		if (this.pastClaimDeadline(tip)) {
+			this.recordClaimDeadline(tip);
+			throw new SwapError(
+				`claim deadline passed: tip ${tip}, refund height ${this.rec.refundHeight}`,
+				'deadline'
+			);
+		}
+		return tip;
 	}
 
-	private async broadcastLatest(tip: number): Promise<void> {
-		const attempts = this.rec.claim!.attempts;
-		const latest = attempts[attempts.length - 1];
-		try {
-			await this.deps.chain.broadcast(latest.rawHex);
-			const updated = attempts.map((a, i) =>
-				i === attempts.length - 1 && a.broadcastAt === undefined
-					? { ...a, broadcastAt: Date.now(), broadcastHeight: tip }
-					: a
+	private async broadcastLatest(
+		tip: number,
+		preparedHex?: string
+	): Promise<void> {
+		const latest = this.rec.claim!.attempts.at(-1)!;
+		let rawHex = preparedHex ?? latest.rawHex;
+		if (!preparedHex && (!rawHex || !this.claimPublished())) {
+			const funding = this.rec.funding;
+			if (!funding) return;
+			const raw = await this.deps.chain.getTransaction(
+				funding.txidHex,
+				funding.confirmedHeight
 			);
-			this.persist({
-				claim: { ...this.rec.claim!, attempts: updated },
-				lastError: undefined
-			});
-			this.deps.log('swap_claim_broadcast', {
-				swapId: this.rec.swapIdHex,
-				txid: latest.txidHex,
-				feeSat: latest.feeSat
-			});
+			if (!raw) return;
+			if (!rawHex) {
+				// Use the journaled fee to recover the exact transaction across restarts.
+				const build = await this.claimBuilder(raw, funding.vout);
+				const tx = build(BigInt(latest.feeSat));
+				if (tx.getId() !== latest.txidHex) {
+					throw new SwapError(
+						'reconstructed claim does not match its recorded txid',
+						'storage'
+					);
+				}
+				rawHex = tx.toHex();
+			}
+			tip = await this.checkClaimWindow(raw, funding);
+		}
+		if (!rawHex) return;
+		try {
+			if ((await this.deps.chain.broadcast(rawHex)) !== latest.txidHex) {
+				throw new Error('chain backend returned a different txid');
+			}
 		} catch (err) {
-			this.persist({
-				lastError: err instanceof Error ? err.message : String(err)
-			});
+			// Some backends include the full unbroadcast request in an error.
+			const reason =
+				this.rec.secrets !== undefined
+					? 'claim broadcast failed'
+					: err instanceof Error
+					? err.message
+					: String(err);
+			this.persist({ lastError: reason });
 			this.deps.log('swap_claim_broadcast_failed', {
 				swapId: this.rec.swapIdHex,
-				error: String(err)
+				error: reason
 			});
+			return;
 		}
+		this.markBroadcast(latest.txidHex, tip, rawHex);
+		this.deps.log('swap_claim_broadcast', {
+			swapId: this.rec.swapIdHex,
+			txid: latest.txidHex,
+			feeSat: latest.feeSat
+		});
+	}
+
+	private markBroadcast(txid: string, tip: number, rawHex?: string): void {
+		const claim = this.rec.claim!;
+		const attempts = claim.attempts.map((a) =>
+			a.txidHex === txid
+				? {
+						...a,
+						rawHex: a.rawHex ?? rawHex,
+						broadcastAt: a.broadcastAt ?? Date.now(),
+						broadcastHeight: a.broadcastHeight ?? tip
+				  }
+				: a
+		);
+		this.persist({ claim: { ...claim, attempts }, lastError: undefined });
 	}
 
 	private async followClaim(tip: number): Promise<void> {
@@ -785,6 +956,10 @@ export class ReverseSwap {
 				a.txidHex,
 				a.broadcastHeight
 			);
+			if (confs === 0 && a.broadcastAt === undefined) {
+				// A node accepted our transaction even though its broadcast reply was lost.
+				this.markBroadcast(a.txidHex, tip);
+			}
 			if (confs !== null && confs >= 1) {
 				this.persist({
 					state: 'CLAIMED',
@@ -802,10 +977,21 @@ export class ReverseSwap {
 				return;
 			}
 		}
-		const latest = attempts[attempts.length - 1];
+		const latest = this.rec.claim?.attempts.at(-1);
 		if (!latest) return;
 		if (latest.broadcastAt === undefined) {
-			await this.broadcastLatest(tip);
+			try {
+				await this.broadcastLatest(tip);
+			} catch (err) {
+				// A withheld first disclosure still needs to watch for the provider's refund.
+				if (
+					!(
+						err instanceof SwapError &&
+						(err.code === 'funding_unconfirmed' || err.code === 'deadline')
+					)
+				)
+					throw err;
+			}
 			return;
 		}
 		const due =
@@ -824,6 +1010,10 @@ export class ReverseSwap {
 		const latest = attempts[attempts.length - 1];
 		if (!latest || this.rec.state !== 'CLAIM_BROADCAST') return null;
 		const height = tip ?? (await this.deps.chain.currentHeight());
+		if (!this.claimPublished()) {
+			await this.broadcastLatest(height);
+			return null;
+		}
 		const funding = this.rec.funding;
 		if (!funding) return null;
 		const raw = await this.deps.chain.getTransaction(
@@ -832,25 +1022,10 @@ export class ReverseSwap {
 		);
 		if (!raw) return null;
 		const rate = bumpedFeeRate(latest.feeRateSatPerVb, this.deps.policy);
+		const build = await this.claimBuilder(raw, funding.vout);
 		let built;
 		try {
-			built = claimFeeForRate(
-				(feeSat) =>
-					swaps.buildSwapClaimTx({
-						htlc: this.htlc(),
-						fundingTransaction: bitcoin.Transaction.fromBuffer(raw),
-						outputIndex: funding.vout,
-						destinationScript: Buffer.from(
-							this.rec.destinationScriptHex,
-							'hex'
-						),
-						feeSatoshis: feeSat,
-						privateKey: Buffer.from(this.rec.claimPrivkeyHex, 'hex'),
-						preimage: Buffer.from(this.rec.preimageHex, 'hex')
-					}),
-				rate,
-				this.deps.policy
-			);
+			built = claimFeeForRate(build, rate, this.deps.policy);
 		} catch (err) {
 			this.deps.log('swap_bump_failed', {
 				swapId: this.rec.swapIdHex,
@@ -867,9 +1042,10 @@ export class ReverseSwap {
 			await this.broadcastLatest(height);
 			return null;
 		}
+		const rawHex = built.tx.toHex();
 		const attempt = {
+			rawHex: this.rec.secrets === undefined ? rawHex : undefined,
 			txidHex: built.tx.getId(),
-			rawHex: built.tx.toHex(),
 			feeSat: built.feeSat.toString(),
 			feeRateSatPerVb: built.feeRateSatPerVb,
 			builtAt: Date.now()
@@ -877,7 +1053,7 @@ export class ReverseSwap {
 		this.persist({
 			claim: { ...this.rec.claim!, attempts: [...attempts, attempt] }
 		});
-		await this.broadcastLatest(height);
+		await this.broadcastLatest(height, rawHex);
 		return attempt.txidHex;
 	}
 
@@ -886,6 +1062,17 @@ export class ReverseSwap {
 		if (this.running) return this.running;
 		this.stopped = false;
 		this.running = (async (): Promise<IReverseSwapRecord> => {
+			if (this.externalHandoff) {
+				try {
+					await this.externalHandoff.done;
+				} catch (err) {
+					if (this.stopped) return this.record();
+					throw err;
+				}
+			} else if (!isTerminalReverseSwapState(this.rec.state)) {
+				await reverseSwapSecrets(this.rec, this.deps.secrets);
+			}
+			if (this.stopped) return this.record();
 			if (
 				!this.rec.payment?.external &&
 				(this.rec.state === 'CREATED' ||
@@ -896,7 +1083,7 @@ export class ReverseSwap {
 				);
 				if (this.stopped) return this.record();
 				if (known.status === 'unknown') {
-					void this.pay(payOpts).catch((error) =>
+					void this.payVerified(payOpts).catch((error) =>
 						this.deps.log('swap_pay_call_failed', {
 							swapId: this.swapIdHex,
 							error: String(error)
@@ -943,12 +1130,14 @@ export class ReverseSwap {
 	 * Park the swap: no further ticks, and the promise resolves once the
 	 * pass in flight (if any) has finished writing. The record is durable
 	 * at every step, so `resume()` after a restart, or `run()` again in
-	 * this process, continues from exactly where it stopped. A payment
-	 * already handed to the node keeps going in the node; a claim already
-	 * broadcast keeps confirming; nothing is cancelled by stopping.
+	 * this process, continues from exactly where it stopped. An external
+	 * payment handoff waiting on the wallet is cancelled. A payment already
+	 * handed to the node keeps going, and a published claim keeps confirming.
 	 */
 	async stop(): Promise<void> {
 		this.stopped = true;
+		this.externalHandoff?.cancel();
+		this.externalHandoff = null;
 		this.wake?.();
 		if (this.ticking) await this.ticking.catch(() => undefined);
 		if (this.claiming) await this.claiming.catch(() => undefined);

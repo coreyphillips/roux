@@ -43,6 +43,7 @@ import { FeeQuote, reverseOnchainFor, submarineOnchainFor } from './amounts';
 import {
 	isPendingReverse,
 	isPendingSubmarine,
+	publishedClaimTxid,
 	toAnySwapInfo,
 	toPairInfo,
 	toReverseSwapInfo,
@@ -97,6 +98,7 @@ const SWAP_ERROR_STATUS: Record<SwapErrorCode, grpc.status> = {
 	deadline: grpc.status.FAILED_PRECONDITION,
 	funding_unconfirmed: grpc.status.FAILED_PRECONDITION,
 	storage: grpc.status.INTERNAL,
+	secrets: grpc.status.FAILED_PRECONDITION,
 	state: grpc.status.FAILED_PRECONDITION,
 	invoice: grpc.status.FAILED_PRECONDITION,
 	cltv_unsafe: grpc.status.FAILED_PRECONDITION,
@@ -905,7 +907,7 @@ export class BoltzService {
 			amountSat: onchain,
 			destinationScript: destination
 		});
-		if (external) swap.expectExternalPayment();
+		if (external) await swap.expectExternalPayment();
 		const ppm = req.routing_fee_limit_ppm ?? this.options.routingFeeLimitPpm;
 		const maxFeeSat =
 			ppm !== undefined
@@ -927,29 +929,24 @@ export class BoltzService {
 		if (!external && req.accept_zero_conf && req.return_immediately !== true) {
 			// boltzd answers once the claim is out; so does this, at the depth
 			// roux claims at.
-			response.claim_transaction_id = await this.waitForClaim(
-				rec.swapIdHex,
-				cancelled
-			);
+			response.claim_transaction_id = await this.waitForClaim(swap, cancelled);
 		}
 		return response;
 	}
 
 	private waitForClaim(
-		swapIdHex: string,
+		swap: ReverseSwap,
 		cancelled?: Promise<void>
 	): Promise<string> {
 		return new Promise((resolve, reject) => {
-			const settle = (): boolean => {
-				const rec = this.findReverse(swapIdHex)!.record();
-				const claim =
-					rec.claim?.confirmedTxidHex ??
-					rec.claim?.attempts[rec.claim.attempts.length - 1]?.txidHex;
+			const settle = (): void => {
+				const rec = swap.record();
+				const claim = publishedClaimTxid(rec);
 				if (claim) {
+					clearInterval(timer);
 					resolve(claim);
-					return true;
-				}
-				if (isTerminalReverseSwapState(rec.state)) {
+				} else if (isTerminalReverseSwapState(rec.state)) {
+					clearInterval(timer);
 					const info = toReverseSwapInfo(rec, this.options.network);
 					reject(
 						new RpcError(
@@ -957,16 +954,16 @@ export class BoltzService {
 							`reverse swap failed: ${info.error || info.status}`
 						)
 					);
-					return true;
 				}
-				return false;
 			};
-			if (settle()) return;
-			const off = this.swaps.reverse.onChange((change) => {
-				if (change.swapIdHex === swapIdHex && settle()) off();
-			});
+			// Broadcast acknowledgement updates the attempt without a state change.
+			const timer = setInterval(
+				settle,
+				Math.min(1000, this.swaps.policy.chainPollMs)
+			);
+			settle();
 			cancelled?.then(() => {
-				off();
+				clearInterval(timer);
 				reject(new RpcError(grpc.status.CANCELLED, 'call cancelled'));
 			});
 		});

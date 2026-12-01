@@ -23,6 +23,9 @@
  * height, the client refunds itself. The same chain seam serves it, the
  * Lightning seam grows invoice creation and lookup, and a third seam
  * (ISwapFunder) sends the coins.
+ *
+ * One optional seam, ISwapSecretProvider, moves a swap's secrets out of
+ * the record and into the host's wallet; see secrets.ts.
  */
 
 import { RouxNetwork } from '../types';
@@ -99,6 +102,38 @@ export interface ISwapFunder {
 		address: string,
 		label: string
 	): Promise<{ txidHex: string; vout: number } | null>;
+}
+
+/**
+ * Derive a reverse swap's claim key and preimage or a submarine swap's
+ * refund key from a wallet seed. The ledger stores a reference for recovery.
+ * Payment receipts and published claims can still reveal a preimage.
+ * Roux includes a file-backed implementation, `FileSecretProvider`.
+ *
+ * Every method takes the record's `secrets.idHex`, the 16 random bytes roux
+ * chose for the swap before any wire traffic (the provider names the swap
+ * only in its ack, too late for the preimage the payment hash comes from).
+ * Each method must return the same bytes for the same seed and id across
+ * restarts. Roux checks the derived values against the stored payment hash
+ * and public keys before using them.
+ */
+export interface ISwapSecretProvider {
+	/** Named on every record this provider derives for; `resume()` matches it. */
+	readonly id: string;
+	/** Reverse swaps: the 32-byte preimage the payment hash is taken from. */
+	derivePreimage(idHex: string): Buffer | Promise<Buffer>;
+	/** Reverse swaps: the scalar that signs the claim. */
+	deriveClaimKey(idHex: string): Buffer | Promise<Buffer>;
+	/** Submarine swaps: the scalar that signs the refund. */
+	deriveRefundKey(idHex: string): Buffer | Promise<Buffer>;
+}
+
+/** What a record says about the secrets it does not hold. */
+export interface ISwapRecordSecrets {
+	/** The `ISwapSecretProvider.id` that derived them. */
+	provider: string;
+	/** The id they were derived from; not secret. */
+	idHex: string;
 }
 
 export interface ISwapChainOutput {
@@ -295,7 +330,11 @@ export function isTerminalReverseSwapState(state: ReverseSwapState): boolean {
 
 export interface IReverseSwapClaimAttempt {
 	txidHex: string;
-	rawHex: string;
+	/**
+	 * A signed claim contains the preimage. Seed-backed swaps can rebuild an
+	 * unpublished attempt from its recorded fee and derivation reference.
+	 */
+	rawHex?: string;
 	feeSat: string;
 	feeRateSatPerVb: number;
 	builtAt: number;
@@ -304,9 +343,9 @@ export interface IReverseSwapClaimAttempt {
 }
 
 /**
- * One swap as this device knows it. Holds the claim key and the preimage:
- * a claim after a crash needs exactly those and nothing else. Bigints are
- * decimal strings and buffers hex, so the record is plain JSON.
+ * Persisted reverse swap contract and progress. The record holds the claim
+ * key and preimage or references the provider that derives them. Bigints
+ * are decimal strings and buffers are hex so the record is plain JSON.
  */
 export interface IReverseSwapRecord {
 	version: 1;
@@ -316,8 +355,11 @@ export interface IReverseSwapRecord {
 	createdAt: number;
 	createdHeight: number;
 	paymentHashHex: string;
-	preimageHex: string;
-	claimPrivkeyHex: string;
+	/** Absent when `secrets` is set: derived on demand instead. */
+	preimageHex?: string;
+	claimPrivkeyHex?: string;
+	/** Set when the host's wallet keeps the two above. */
+	secrets?: ISwapRecordSecrets;
 	claimPubkeyHex: string;
 	refundPubkeyHex: string;
 	refundHeight: number;
@@ -375,6 +417,7 @@ export type SwapErrorCode =
 	| 'funding_unconfirmed'
 	| 'storage'
 	| 'state'
+	| 'secrets'
 	// Submarine swaps.
 	| 'invoice'
 	| 'cltv_unsafe'
@@ -430,13 +473,15 @@ export function isTerminalSubmarineSwapState(
 	return state === 'SETTLED' || state === 'REFUNDED' || state === 'CANCELLED';
 }
 
-/** A refund attempt has the same shape as a claim attempt. */
-export type ISubmarineSwapRefundAttempt = IReverseSwapClaimAttempt;
+/** Signed refund bytes are durable before broadcast and contain no preimage. */
+export interface ISubmarineSwapRefundAttempt extends IReverseSwapClaimAttempt {
+	rawHex: string;
+}
 
 /**
- * One submarine swap as this device knows it. Holds the refund private
- * key: a refund after a crash needs exactly that. No preimage: the invoice
- * is the node's, and the provider learns the preimage by paying it.
+ * Persisted submarine swap contract and progress. The record holds the
+ * refund key or references the provider that derives it. A settled invoice
+ * receipt can include the preimage from the Lightning node.
  */
 export interface ISubmarineSwapRecord {
 	version: 1;
@@ -446,7 +491,10 @@ export interface ISubmarineSwapRecord {
 	createdAt: number;
 	createdHeight: number;
 	paymentHashHex: string;
-	refundPrivkeyHex: string;
+	/** Absent when `secrets` is set: derived on demand instead. */
+	refundPrivkeyHex?: string;
+	/** Set when the host's wallet keeps the refund key. */
+	secrets?: ISwapRecordSecrets;
 	refundPubkeyHex: string;
 	claimPubkeyHex: string;
 	refundHeight: number;

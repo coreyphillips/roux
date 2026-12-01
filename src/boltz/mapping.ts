@@ -160,7 +160,7 @@ export function toSwapInfo(
 		state,
 		error: rec.lastError ?? rec.refundBlockedReason ?? '',
 		status,
-		private_key: rec.refundPrivkeyHex,
+		private_key: rec.refundPrivkeyHex ?? '',
 		preimage: rec.invoice?.preimageHex ?? '',
 		redeem_script: witnessScriptHex(rec),
 		invoice: rec.bolt11,
@@ -244,20 +244,29 @@ function reverseError(rec: IReverseSwapRecord): string {
 	return '';
 }
 
+/** A prepared claim can still be refused by the chain backend. */
+export function publishedClaimTxid(rec: IReverseSwapRecord): string {
+	if (rec.claim?.confirmedTxidHex) return rec.claim.confirmedTxidHex;
+	const attempts = rec.claim?.attempts ?? [];
+	for (let i = attempts.length - 1; i >= 0; i--) {
+		if (attempts[i].broadcastAt !== undefined) return attempts[i].txidHex;
+	}
+	return '';
+}
+
 export function toReverseSwapInfo(
 	rec: IReverseSwapRecord,
 	network: RouxNetwork
 ): ReverseSwapInfo {
 	const { state, status } = reverseState(rec);
 	const fees = reverseFees(rec);
-	const claim = lastAttempt(rec.claim?.attempts);
 	return {
 		id: rec.swapIdHex,
 		state,
 		error: reverseError(rec),
 		status,
-		private_key: rec.claimPrivkeyHex,
-		preimage: rec.preimageHex,
+		private_key: rec.claimPrivkeyHex ?? '',
+		preimage: rec.preimageHex ?? rec.payment?.preimageHex ?? '',
 		redeem_script: witnessScriptHex(rec),
 		invoice: rec.bolt11,
 		claim_address: addressOf(rec.destinationScriptHex, network),
@@ -265,7 +274,7 @@ export function toReverseSwapInfo(
 		invoice_amount: Number(sat(rec.invoiceAmountMsat) / 1000n),
 		timeout_block_height: rec.refundHeight,
 		lockup_transaction_id: rec.funding?.txidHex ?? '',
-		claim_transaction_id: rec.claim?.confirmedTxidHex ?? claim?.txidHex ?? '',
+		claim_transaction_id: publishedClaimTxid(rec),
 		pair: BTC_PAIR,
 		chan_ids: [],
 		created_at: seconds(rec.createdAt),

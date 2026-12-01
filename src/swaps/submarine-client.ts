@@ -27,6 +27,11 @@ import { deliverIsolated } from '../link/types';
 import { EphemeralStorageError, MemoryStorage } from '../storage';
 import { SubmarineSwapStore } from './store';
 import {
+	deriveSwapSecret,
+	newSwapSecretRef,
+	submarineRefundKey
+} from './secrets';
+import {
 	requestSwapQuote,
 	swapFeeCeiling,
 	swapSats,
@@ -61,7 +66,7 @@ export interface ISubmarineSwapCreateParams {
 	invoice?: string;
 	/** The most to give up below the amount (sat); default 3% plus 1000. */
 	maxTotalFeeSat?: Sats;
-	/** 32-byte refund private key; random unless given. */
+	/** 32-byte refund private key; random unless given. Refused with `swaps.secrets`. */
 	refundKey?: Buffer;
 	/** Native-segwit output script a refund pays; default the payer's wallet. */
 	refundDestinationScript?: Buffer;
@@ -129,6 +134,7 @@ export class SubmarineSwapClient {
 			chain,
 			store: this.store,
 			policy: this.policy,
+			secrets: this.options.secrets,
 			log: this.log,
 			notify: (change): void =>
 				deliverIsolated(this.listeners, change, (err) =>
@@ -162,16 +168,29 @@ export class SubmarineSwapClient {
 	): Promise<SubmarineSwap> {
 		const peer = assertPubkeyHex(providerPubkeyHex, 'provider pubkey');
 		const { payer, chain } = this.deps();
+		const secrets = this.options.secrets;
 		if (this.options.refuseEphemeralStorage ?? !this.options.storage) {
-			throw new EphemeralStorageError('a submarine swap (its refund key)');
+			throw new EphemeralStorageError(
+				'a submarine swap (its refund recovery record)'
+			);
 		}
 		const amountSat = swapSats(params.amountSat, 'amountSat');
 		if (amountSat <= 0n)
 			throw new SwapError('amountSat must be positive', 'policy');
 		const maxTotalFeeSat = swapFeeCeiling(amountSat, params.maxTotalFeeSat);
-		const refundKey = params.refundKey
-			? Buffer.from(params.refundKey)
-			: crypto.randomBytes(32);
+		if (secrets && params.refundKey !== undefined) {
+			throw new SwapError(
+				'Pass either refundKey or swaps.secrets for a submarine swap',
+				'policy'
+			);
+		}
+		const secretRef = secrets && newSwapSecretRef(secrets);
+		const refundKey =
+			secrets && secretRef
+				? await deriveSwapSecret(secrets, secretRef.idHex, 'refund')
+				: params.refundKey
+				? Buffer.from(params.refundKey)
+				: crypto.randomBytes(32);
 		if (!bcrypto.isValidPrivateKey(refundKey))
 			throw new SwapError('refundKey is not a valid scalar', 'policy');
 		const refundPubkey = bcrypto.getPublicKey(refundKey);
@@ -432,7 +451,9 @@ export class SubmarineSwapClient {
 			createdAt: Date.now(),
 			createdHeight: currentHeight,
 			paymentHashHex: paymentHash.toString('hex'),
-			refundPrivkeyHex: refundKey.toString('hex'),
+			...(secretRef
+				? { secrets: secretRef }
+				: { refundPrivkeyHex: refundKey.toString('hex') }),
 			refundPubkeyHex: refundPubkey.toString('hex'),
 			claimPubkeyHex: terms.htlc.claimPublicKey.toString('hex'),
 			refundHeight: terms.htlc.refundHeight,
@@ -495,7 +516,9 @@ export class SubmarineSwapClient {
 	 * chain. A CREATED record nothing was sent for is reported and funded
 	 * only when asked (`fund: true`); one whose funding call was made and
 	 * lost is reported and NEVER funded again by this call; `run: true`
-	 * starts the loops for everything unresolved.
+	 * starts the loops for everything unresolved. A record naming a secret
+	 * provider this client was not given is reported as an error and left
+	 * alone: it belongs to another wallet, and nothing here could refund it.
 	 */
 	async resume(
 		opts: { fund?: boolean; run?: boolean } = {}
@@ -514,6 +537,8 @@ export class SubmarineSwapClient {
 			}
 			try {
 				const swap = this.wrap(record);
+				// A manual funding prompt also needs a recoverable refund key.
+				await submarineRefundKey(record, this.options.secrets);
 				// A pass first: the invoice may have settled, a funding may be
 				// found (attempt txid, wallet, script scan), a refund may be due.
 				await swap.tick();

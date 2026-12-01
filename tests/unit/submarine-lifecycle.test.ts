@@ -11,7 +11,11 @@ import { expect } from 'chai';
 import * as bitcoin from 'bitcoinjs-lib';
 import { MemoryStorage, SubmarineSwap, SwapClient } from '../../src';
 import { SUBMARINE_SWAP_STORAGE_KEY } from '../../src/swaps/store';
-import { ISubmarineSwapRecord, SwapError } from '../../src/swaps/types';
+import {
+	ISubmarineSwapRecord,
+	ISwapInvoiceStatus,
+	SwapError
+} from '../../src/swaps/types';
 import { FakeProvider, IFakeProviderKnobs } from '../swaps/fake-provider';
 import { linkPair } from '../swaps/fake-link';
 import { MockChain } from '../swaps/mock-chain';
@@ -118,6 +122,35 @@ function mineTo(s: IScene, height: number): void {
 }
 
 describe('SubmarineSwap lifecycle', function () {
+	it('only stores a matching invoice preimage after settlement', async function () {
+		const s = scene();
+		const swap = await s.client.submarine.create(s.provider.id, {
+			amountSat: AMOUNT
+		});
+		const invoice = s.payer.invoices.get(swap.record().paymentHashHex)!;
+		// Some wallet APIs know their own invoice preimage even while unpaid.
+		s.payer.lookupInvoice = async (): Promise<ISwapInvoiceStatus> => ({
+			state: invoice.state,
+			preimage: invoice.preimage
+		});
+		for (const state of ['open', 'accepted', 'settled'] as const) {
+			invoice.state = state;
+			await swap.tick();
+			const doc = s.storage.loadWalletData(SUBMARINE_SWAP_STORAGE_KEY)!;
+			expect(doc.includes(invoice.preimage.toString('hex'))).to.equal(
+				state === 'settled'
+			);
+		}
+
+		const other = await s.client.submarine.create(s.provider.id, {
+			amountSat: AMOUNT
+		});
+		await other.tick();
+		expect(other.state).to.equal('CREATED');
+		expect(s.logs).to.include('swap_invoice_lookup_failed');
+		expect(other.record().invoice?.preimageHex).to.equal(undefined);
+	});
+
 	it('submits one wallet payment when two handles fund the same swap concurrently', async function () {
 		const s = scene();
 		const swap = await s.client.submarine.create(s.provider.id, {

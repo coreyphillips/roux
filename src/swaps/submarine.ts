@@ -3,7 +3,8 @@
  * its refund.
  *
  *   create (submarine-client.ts)  record persisted CREATED with the refund
- *                                 key, nothing funded
+ *                                 key (or the id that derives it), nothing
+ *                                 funded
  *   fund()                        fundingAttempt persisted BEFORE the funder
  *                                 is asked; the outpoint verified and
  *                                 recorded when it answers
@@ -44,6 +45,7 @@ import { IPeerLink } from '../link/types';
 import { exchange } from '../link/exchange';
 import { SubmarineSwapStore } from './store';
 import { feeForRate, bumpedFeeRate, replacementFloor } from './fees';
+import { submarineRefundKey } from './secrets';
 import {
 	assertNativeSegwit,
 	isClaimWitness,
@@ -59,6 +61,7 @@ import {
 	ISwapFunder,
 	ISwapInvoiceStatus,
 	ISwapInvoiceSource,
+	ISwapSecretProvider,
 	SwapError,
 	isTerminalSubmarineSwapState
 } from './types';
@@ -71,6 +74,8 @@ export interface ISubmarineSwapDeps {
 	store: SubmarineSwapStore;
 	policy: ISwapClientPolicy;
 	log: RouxLog;
+	/** Derives the refund key when the record does not hold it. */
+	secrets?: ISwapSecretProvider;
 	/** Told after every persisted state change. */
 	notify?: (change: ISubmarineSwapChange) => void;
 }
@@ -243,6 +248,8 @@ export class SubmarineSwap {
 				'already_funded'
 			);
 		}
+		// Verify that our wallet can refund this contract before sending coins.
+		await submarineRefundKey(this.rec, this.deps.secrets);
 		const invoice = await this.lookupInvoice();
 		const tip = await this.deps.chain.currentHeight();
 		if (Date.now() >= this.rec.providerExpiresAt * 1000) {
@@ -454,7 +461,20 @@ export class SubmarineSwap {
 				'not_configured'
 			);
 		}
-		return this.deps.payer.lookupInvoice(this.paymentHash());
+		const hash = this.paymentHash();
+		const invoice = await this.deps.payer.lookupInvoice(hash);
+		if (!invoice.preimage) return invoice;
+		if (invoice.state !== 'settled') return { ...invoice, preimage: undefined };
+		if (
+			invoice.preimage.length !== 32 ||
+			!bitcoin.crypto.sha256(invoice.preimage).equals(hash)
+		) {
+			throw new SwapError(
+				'settled invoice preimage does not match this swap',
+				'invoice'
+			);
+		}
+		return invoice;
 	}
 
 	/** Read the invoice; a settled one ends the swap whatever its state. */
@@ -473,7 +493,7 @@ export class SubmarineSwap {
 		this.persist({
 			invoice: {
 				state: status.state,
-				preimageHex: status.preimage?.toString('hex') ?? previous?.preimageHex,
+				preimageHex: status.preimage?.toString('hex'),
 				htlcsInFlight: status.htlcsInFlight,
 				checkedAt: Date.now(),
 				acceptedSeenAt: invoiceHoldsHtlc(status)
@@ -795,8 +815,7 @@ export class SubmarineSwap {
 							state: 'unknown',
 							checkedAt: Date.now()
 						}),
-						preimageHex:
-							this.rec.invoice?.preimageHex ?? preimage?.toString('hex')
+						preimageHex: preimage.toString('hex')
 					}
 				});
 				this.deps.log(
@@ -889,6 +908,7 @@ export class SubmarineSwap {
 			opts.feeRateSatPerVb ??
 			(await this.deps.chain.estimateFeeRateSatPerVb?.(2)) ??
 			this.deps.policy.defaultFeeRateSatPerVb;
+		const privateKey = await submarineRefundKey(this.rec, this.deps.secrets);
 		const built = feeForRate(
 			(feeSat) =>
 				swaps.buildSwapRefundTx({
@@ -900,7 +920,7 @@ export class SubmarineSwap {
 						'hex'
 					),
 					feeSatoshis: feeSat,
-					privateKey: Buffer.from(this.rec.refundPrivkeyHex, 'hex')
+					privateKey
 				}),
 			rate,
 			{ maxFeeSat: this.deps.policy.maxRefundFeeSat }
@@ -1081,6 +1101,7 @@ export class SubmarineSwap {
 		);
 		if (!raw) return null;
 		const rate = bumpedFeeRate(latest.feeRateSatPerVb, this.deps.policy);
+		const privateKey = await submarineRefundKey(this.rec, this.deps.secrets);
 		let built;
 		try {
 			built = feeForRate(
@@ -1094,7 +1115,7 @@ export class SubmarineSwap {
 							'hex'
 						),
 						feeSatoshis: feeSat,
-						privateKey: Buffer.from(this.rec.refundPrivkeyHex, 'hex')
+						privateKey
 					}),
 				rate,
 				{ maxFeeSat: this.deps.policy.maxRefundFeeSat }
@@ -1149,6 +1170,10 @@ export class SubmarineSwap {
 		if (this.running) return this.running;
 		this.stopped = false;
 		this.running = (async (): Promise<ISubmarineSwapRecord> => {
+			if (!isTerminalSubmarineSwapState(this.rec.state)) {
+				await submarineRefundKey(this.rec, this.deps.secrets);
+				if (this.stopped) return this.record();
+			}
 			if (
 				this.rec.state === 'CREATED' &&
 				!this.rec.funding &&

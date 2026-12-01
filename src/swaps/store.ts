@@ -1,31 +1,31 @@
 /**
- * Where the swap records live: one JSON document per direction under the
- * keys `swaps:reverse` and `swaps:submarine` of the host's
- * IWalletDataStorage.
- *
- * Unlike the direct-funding payment record, a swap record IS key material:
- * a reverse record holds the claim private key and the preimage, a
- * submarine record the refund private key, because a claim or refund after
- * a crash needs exactly those. A host must treat the storage it hands
- * roux as it would a wallet file (encrypt at rest, restrict its mode). A
- * key-deriving hook, so nothing secret is written, is a documented
- * follow-up (roux issue #1) for both directions.
+ * Each direction has one ledger in the host's wallet storage. Legacy records
+ * contain private keys. Derived records keep the public derivation reference
+ * and still contain wallet activity and payment receipts. Back up the ledger
+ * and its secret provider together.
  */
 
 import { IWalletDataStorage } from '../storage';
+import { isSwapSecretRef } from './secrets';
 import { IReverseSwapRecord, ISubmarineSwapRecord, SwapError } from './types';
 
 export const REVERSE_SWAP_STORAGE_KEY = 'swaps:reverse';
 export const SUBMARINE_SWAP_STORAGE_KEY = 'swaps:submarine';
 
+/**
+ * Keep existing ledgers at version 1 until the first derived record is written.
+ * Older clients then refuse version 2 before attempting to use a missing key.
+ * Inline and derived records can coexist in the same version 2 ledger.
+ */
 interface IDocument<T> {
-	version: 1;
+	version: 1 | 2;
 	swaps: Record<string, T>;
 }
 
 interface ISwapRecordLike {
 	swapIdHex: string;
 	paymentHashHex: string;
+	secrets?: { provider: string; idHex: string };
 }
 
 export class SwapStore<T extends ISwapRecordLike> {
@@ -48,20 +48,23 @@ export class SwapStore<T extends ISwapRecordLike> {
 		try {
 			const parsed = JSON.parse(raw) as Partial<IDocument<T>> | null;
 			if (
-				parsed?.version !== 1 ||
+				(parsed?.version !== 1 && parsed?.version !== 2) ||
 				!parsed.swaps ||
 				typeof parsed.swaps !== 'object' ||
 				Array.isArray(parsed.swaps)
 			) {
-				throw new Error('expected a version 1 swap document');
+				throw new Error('expected a version 1 or 2 swap document');
 			}
 			for (const [id, row] of Object.entries(parsed.swaps)) {
 				if (row?.swapIdHex !== id || typeof row.paymentHashHex !== 'string') {
 					throw new Error('invalid swap record');
 				}
+				if (parsed.version === 1 && row.secrets !== undefined) {
+					throw new Error('derived swap secrets require a version 2 document');
+				}
 			}
 			return {
-				version: 1,
+				version: parsed.version,
 				swaps: Object.assign(Object.create(null), parsed.swaps)
 			};
 		} catch (err) {
@@ -129,6 +132,12 @@ export class SwapStore<T extends ISwapRecordLike> {
 	private write(doc: IDocument<T>, record: T): T {
 		const stored = { ...record, updatedAt: Date.now() };
 		doc.swaps[record.swapIdHex] = stored;
+		if (record.secrets !== undefined) {
+			if (!isSwapSecretRef(record.secrets)) {
+				throw new SwapError('invalid swap secret reference', 'storage');
+			}
+			doc.version = 2;
+		}
 		this.storage.saveWalletData(this.key, JSON.stringify(doc));
 		return stored;
 	}

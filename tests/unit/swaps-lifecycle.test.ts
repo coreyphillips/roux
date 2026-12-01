@@ -11,7 +11,7 @@ import * as bitcoin from 'bitcoinjs-lib';
 import { swaps } from 'beignet/lightning';
 import { MemoryStorage, ReverseSwap, SwapClient } from '../../src';
 import { REVERSE_SWAP_STORAGE_KEY } from '../../src/swaps/store';
-import { IReverseSwapRecord } from '../../src/swaps/types';
+import { IReverseSwapRecord, ISwapSecretProvider } from '../../src/swaps/types';
 import { FakeProvider } from '../swaps/fake-provider';
 import { linkPair } from '../swaps/fake-link';
 import { MockChain } from '../swaps/mock-chain';
@@ -25,20 +25,31 @@ interface IScene {
 	payer: FakePayer;
 	storage: MemoryStorage;
 	logs: string[];
-	reopen(): SwapClient;
+	reopen(provider?: ISwapSecretProvider): SwapClient;
 }
 
-function scene(policy: Record<string, unknown> = {}): IScene {
+const hostKeys: ISwapSecretProvider = {
+	id: 'test-wallet',
+	derivePreimage: () => Buffer.alloc(32, 1),
+	deriveClaimKey: () => Buffer.alloc(32, 2),
+	deriveRefundKey: () => Buffer.alloc(32, 3)
+};
+
+function scene(
+	policy: Record<string, unknown> = {},
+	secrets?: ISwapSecretProvider
+): IScene {
 	const { client: clientLink, provider: providerLink } = linkPair();
 	const provider = new FakeProvider(providerLink);
 	const chain = new MockChain();
 	const storage = new MemoryStorage();
 	const payer = new FakePayer(storage);
 	const logs: string[] = [];
-	const make = (): SwapClient =>
+	const make = (walletKeys = secrets): SwapClient =>
 		new SwapClient({
 			link: clientLink,
 			network: 'regtest',
+			secrets: walletKeys,
 			payer,
 			chain,
 			storage,
@@ -231,22 +242,147 @@ describe('ReverseSwap lifecycle', function () {
 		const attempt = r.claim!.attempts[0];
 		expect(attempt.broadcastAt).to.equal(undefined);
 		expect(r.lastError).to.match(/refused/);
-		expect(stored(s, swap.swapIdHex).claim!.attempts[0].rawHex).to.equal(
-			attempt.rawHex
-		);
-		const tx = bitcoin.Transaction.fromHex(attempt.rawHex);
+		// Legacy plaintext records retain the signed transaction before broadcast.
+		expect(attempt.rawHex).to.be.a('string');
+		expect(stored(s, swap.swapIdHex).claim!.attempts[0]).to.deep.equal(attempt);
+		// Next tick: the same bytes go out, and are kept once they have.
+		await swap.tick();
+		expect(s.chain.broadcasts).to.deep.equal([attempt.txidHex]);
+		const sent = swap.record().claim!.attempts[0];
+		expect(sent.broadcastAt).to.be.a('number');
+		expect(swap.record().lastError).to.equal(undefined);
+		const tx = bitcoin.Transaction.fromHex(sent.rawHex!);
+		expect(tx.getId()).to.equal(attempt.txidHex);
 		expect(tx.outs[0].script.toString('hex')).to.equal(r.destinationScriptHex);
 		// The fee was sized from a probe build; a signature byte may differ.
-		expect(Number(attempt.feeSat)).to.be.within(
+		expect(Number(sent.feeSat)).to.be.within(
 			tx.virtualSize() * 3,
 			(tx.virtualSize() + 3) * 3
 		);
 		expect(tx.ins[0].witness[1].toString('hex')).to.equal(r.preimageHex);
-		// Next tick: the same bytes go out.
+	});
+
+	it('reconstructs an unpublished derived claim at its journaled fee and txid', async function () {
+		const s = scene({}, hostKeys);
+		const swap = await started(s);
+		await waitFor(() => s.payer.calls.length === 1, 'payment sent');
+		s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		const broadcast = s.chain.broadcast.bind(s.chain);
+		s.chain.broadcast = async (rawHex): Promise<string> => {
+			throw new Error(rawHex);
+		};
 		await swap.tick();
-		expect(s.chain.broadcasts).to.deep.equal([attempt.txidHex]);
-		expect(swap.record().claim!.attempts[0].broadcastAt).to.be.a('number');
-		expect(swap.record().lastError).to.equal(undefined);
+		const first = swap.record().claim!.attempts[0];
+		expect(first.rawHex).to.be.undefined;
+		expect(s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)).not.to.include(
+			Buffer.alloc(32, 1).toString('hex')
+		);
+		s.chain.feeRate = 200;
+		s.chain.broadcast = broadcast;
+		const restored = await s.reopen().reverse.resume();
+		expect(restored.errors).to.be.empty;
+		const attempts = restored.resumed[0].record().claim!.attempts;
+		expect(attempts).to.have.length(1);
+		expect(attempts[0].txidHex).to.equal(first.txidHex);
+		expect(s.chain.broadcasts).to.deep.equal([first.txidHex]);
+	});
+
+	it('checks depth and deadline again after an unacknowledged first attempt', async function () {
+		const s = scene({}, hostKeys);
+		const swap = await started(s);
+		await waitFor(() => s.payer.calls.length === 1, 'payment sent');
+		const funding = s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		s.chain.failNextBroadcasts = 1;
+		await swap.tick();
+		s.chain.confirm(funding, 0);
+		const demoted = await s.reopen().reverse.resume();
+		expect(demoted.errors).to.be.empty;
+		expect(demoted.resumed).to.have.length(1);
+		expect(s.chain.broadcasts).to.be.empty;
+		s.chain.confirm(funding, 1000);
+		s.chain.height = swap.record().refundHeight;
+		const late = await s.reopen().reverse.resume();
+		expect(late.errors).to.be.empty;
+		expect(late.resumed[0].record().claimDeadlinePassedAt).to.be.a('number');
+		expect(s.chain.broadcasts).to.be.empty;
+		expect(swap.record().claim!.attempts[0].rawHex).to.be.undefined;
+		s.provider.refund(s.chain, swap.swapIdHex, s.chain.height);
+		await late.resumed[0].tick();
+		expect(late.resumed[0].state).to.equal('EXPIRED');
+	});
+
+	it('claims replacement funding after restart while keeping the old attempt as history', async function () {
+		const s = scene({}, hostKeys);
+		const swap = await started(s);
+		await waitFor(() => s.payer.calls.length === 1, 'payment sent');
+		const funding = s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		s.chain.failNextBroadcasts = 1;
+		await swap.tick();
+		const original = swap.record().claim!.attempts[0];
+		s.chain.evict(funding);
+		const replacement = s.provider.fund(s.chain, swap.swapIdHex);
+		const resumed = s.reopen().reverse.get(swap.swapIdHex)!;
+		await resumed.tick();
+		await resumed.tick();
+		expect(resumed.record().funding?.txidHex).to.equal(replacement);
+		expect(s.chain.broadcasts).to.be.empty;
+		s.chain.mine(1);
+		await resumed.tick();
+		const attempts = resumed.record().claim!.attempts;
+		expect(attempts).to.have.length(2);
+		expect(attempts[0]).to.deep.equal(original);
+		const input = bitcoin.Transaction.fromHex(attempts[1].rawHex!).ins[0];
+		expect(Buffer.from(input.hash).reverse().toString('hex')).to.equal(
+			replacement
+		);
+		s.chain.mine(1);
+		await resumed.tick();
+		expect(resumed.state).to.equal('CLAIMED');
+	});
+
+	it('recognizes a broadcast that reached the mempool before its acknowledgement was lost', async function () {
+		const s = scene({}, hostKeys);
+		const swap = await started(s);
+		await waitFor(() => s.payer.calls.length === 1, 'payment sent');
+		s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		const broadcast = s.chain.broadcast.bind(s.chain);
+		s.chain.broadcast = async (rawHex): Promise<string> => {
+			await broadcast(rawHex);
+			throw new Error('EOF');
+		};
+		await swap.tick();
+		s.chain.broadcast = broadcast;
+		s.chain.height = swap.record().refundHeight;
+		const restored = await s.reopen().reverse.resume();
+		expect(restored.errors).to.be.empty;
+		const resumed = restored.resumed[0];
+		expect(resumed.record().claim!.attempts[0].broadcastAt).to.be.a('number');
+		s.chain.mine(1);
+		await resumed.tick();
+		expect(resumed.state).to.equal('CLAIMED');
+	});
+
+	it('refuses to pay from a wallet that cannot reproduce the claim key and omits pending or mismatched preimages', async function () {
+		const s = scene({}, hostKeys);
+		const swap = await s.client.reverse.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		const wrong = s.reopen({
+			...hostKeys,
+			deriveClaimKey: () => Buffer.alloc(32, 4)
+		});
+		const restored = wrong.reverse.get(swap.swapIdHex)!;
+		expect(await restored.pay().catch((err) => err.code)).to.equal('secrets');
+		expect(await restored.run().catch((err) => err.code)).to.equal('secrets');
+		expect(
+			(await wrong.reverse.resume({ pay: true, run: true })).errors
+		).to.have.length(1);
+		expect(s.payer.calls).to.be.empty;
+		expect(stored(s, swap.swapIdHex).state).to.equal('CREATED');
+		swap.adoptPayment({ status: 'pending', preimage: Buffer.alloc(32, 1) });
+		expect(stored(s, swap.swapIdHex).payment?.preimageHex).to.be.undefined;
+		swap.adoptPayment({ status: 'succeeded', preimage: Buffer.alloc(32, 4) });
+		expect(stored(s, swap.swapIdHex).payment?.preimageHex).to.be.undefined;
 	});
 
 	it('marks CLAIMED at one confirmation and the payment completes with our preimage', async function () {
@@ -257,7 +393,7 @@ describe('ReverseSwap lifecycle', function () {
 		const claimTxid = swap.record().claim!.attempts[0].txidHex;
 		s.payer.settle(
 			swap.record().paymentHashHex,
-			Buffer.from(swap.record().preimageHex, 'hex')
+			Buffer.from(swap.record().preimageHex!, 'hex')
 		);
 		s.chain.mine(1);
 		await swap.tick();
@@ -506,7 +642,7 @@ describe('ReverseSwap lifecycle', function () {
 		s.chain.mine(1);
 		s.payer.settle(
 			swap.record().paymentHashHex,
-			Buffer.from(swap.record().preimageHex, 'hex')
+			Buffer.from(swap.record().preimageHex!, 'hex')
 		);
 		const final = await done;
 		expect(final.state).to.equal('CLAIMED');
@@ -548,7 +684,7 @@ describe('ReverseSwap lifecycle', function () {
 			expect(s.reopen().reverse.get(b.swapIdHex)!.state).to.equal('EXPIRED');
 		});
 
-		it('FUNDED after a crash claims; CLAIM_BROADCAST re-sends the persisted bytes', async function () {
+		it('recovers a FUNDED swap and replays the original persisted plaintext claim', async function () {
 			const s = scene();
 			const swap = await started(s);
 			s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
@@ -558,7 +694,11 @@ describe('ReverseSwap lifecycle', function () {
 			expect(attempt.broadcastAt).to.equal(undefined);
 			const report = await s.reopen().reverse.resume();
 			expect(report.resumed).to.have.length(1);
+			// A legacy attempt can be rebroadcast from the bytes on file.
 			expect(s.chain.broadcasts).to.deep.equal([attempt.txidHex]);
+			const latest = report.resumed[0].record().claim!.attempts.at(-1)!;
+			expect(latest.txidHex).to.equal(attempt.txidHex);
+			expect(latest.rawHex).to.not.equal(undefined);
 			// A FUNDED row (persisted before any attempt) builds the claim itself.
 			const doc = JSON.parse(
 				s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)!
@@ -593,6 +733,89 @@ describe('ReverseSwap lifecycle', function () {
 	});
 
 	describe('paid externally', function () {
+		it('verifies the recovery wallet before reserving the swap for an external payment', async function () {
+			const s = scene({}, hostKeys);
+			const swap = await s.client.reverse.create(s.provider.id, {
+				amountSat: 100_000
+			});
+			const wrong = s
+				.reopen({ ...hostKeys, deriveClaimKey: () => Buffer.alloc(32, 4) })
+				.reverse.get(swap.swapIdHex)!;
+			expect(
+				await wrong.expectExternalPayment().catch((err) => err.code)
+			).to.equal('secrets');
+			expect(wrong.state).to.equal('CREATED');
+			expect(stored(s, swap.swapIdHex).payment).to.equal(undefined);
+			for (const method of ['pay', 'run'] as const) {
+				const inFlight = wrong[method]();
+				expect(() => wrong.expectExternalPayment()).to.throw(/external payer/);
+				expect(await inFlight.catch((err) => err.code)).to.equal('secrets');
+			}
+			let releaseKey!: (key: Buffer) => void;
+			const recovered = s
+				.reopen({
+					...hostKeys,
+					deriveClaimKey: () =>
+						new Promise<Buffer>((resolve) => {
+							releaseKey = resolve;
+						})
+				})
+				.reverse.get(swap.swapIdHex)!;
+			const handoff = recovered.expectExternalPayment();
+			expect(recovered.expectExternalPayment()).to.equal(handoff);
+			expect(() => recovered.pay()).to.throw(/external payer/);
+			const run = recovered.run();
+			releaseKey(Buffer.alloc(32, 2));
+			await handoff;
+			expect(stored(s, swap.swapIdHex).payment?.external).to.equal(true);
+			await recovered.stop();
+			await run;
+			expect(s.payer.calls).to.be.empty;
+		});
+
+		it('rejects a damaged inline claim key before handing out the invoice', async function () {
+			const s = scene();
+			const swap = await s.client.reverse.create(s.provider.id, {
+				amountSat: 100_000
+			});
+			const doc = JSON.parse(
+				s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)!
+			);
+			doc.swaps[swap.swapIdHex].claimPrivkeyHex = '04'.repeat(32);
+			s.storage.saveWalletData(REVERSE_SWAP_STORAGE_KEY, JSON.stringify(doc));
+			const reopened = s.reopen().reverse.get(swap.swapIdHex)!;
+			expect(() => reopened.expectExternalPayment()).to.throw(/claim key/);
+			expect(stored(s, swap.swapIdHex).state).to.equal('CREATED');
+		});
+
+		it('parks a pending external handoff without waiting for the key provider to unlock', async function () {
+			const s = scene({}, hostKeys);
+			const swap = await s.client.reverse.create(s.provider.id, {
+				amountSat: 100_000
+			});
+			let releaseKey!: (key: Buffer) => void;
+			const recovered = s
+				.reopen({
+					...hostKeys,
+					deriveClaimKey: () =>
+						new Promise<Buffer>((resolve) => {
+							releaseKey = resolve;
+						})
+				})
+				.reverse.get(swap.swapIdHex)!;
+			const handoff = recovered
+				.expectExternalPayment()
+				.catch((err) => err.code);
+			const run = recovered.run();
+			await recovered.stop();
+			expect(await handoff).to.equal('state');
+			expect((await run).state).to.equal('CREATED');
+			releaseKey(Buffer.alloc(32, 2));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(stored(s, swap.swapIdHex).payment).to.equal(undefined);
+			expect(s.payer.calls).to.be.empty;
+		});
+
 		it('never asks the payer, claims once the provider funds, and records the miner fee', async function () {
 			const s = scene();
 			const swap = await s.client.reverse.create(s.provider.id, {
@@ -658,7 +881,7 @@ describe('ReverseSwap lifecycle', function () {
 		s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
 		await swap.tick();
 		const r = swap.record();
-		const claim = bitcoin.Transaction.fromHex(r.claim!.attempts[0].rawHex);
+		const claim = bitcoin.Transaction.fromHex(r.claim!.attempts[0].rawHex!);
 		const funding = s.chain.txs.get(r.funding!.txidHex)!.tx;
 		const preimage = swaps.extractSwapPreimage(claim, {
 			htlc: {

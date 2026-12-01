@@ -122,6 +122,29 @@ async function records(): Promise<{
 }
 
 describe('roux-boltzd mapping', function () {
+	it('serves public fields for swaps that keep their recovery keys in a wallet', async function () {
+		const { submarine, reverse } = await records();
+		const secrets = { provider: 'wallet', idHex: 'aa'.repeat(16) };
+		const subInfo = toSwapInfo(
+			{ ...submarine, secrets, refundPrivkeyHex: undefined },
+			'regtest'
+		);
+		const revInfo = toReverseSwapInfo(
+			{
+				...reverse,
+				secrets,
+				claimPrivkeyHex: undefined,
+				preimageHex: undefined
+			},
+			'regtest'
+		);
+		expect(subInfo.private_key).to.equal('');
+		expect(revInfo.private_key).to.equal('');
+		expect(revInfo.preimage).to.equal('');
+		expect(subInfo.lockup_address).to.equal(submarine.htlcAddress);
+		expect(revInfo.invoice).to.equal(reverse.bolt11);
+	});
+
 	it('maps every submarine state', async function () {
 		const { submarine: r } = await records();
 		const funding = {

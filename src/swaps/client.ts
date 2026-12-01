@@ -34,6 +34,11 @@ import {
 	swapTimeoutError
 } from './request';
 import { ReverseSwap } from './reverse';
+import {
+	deriveSwapSecret,
+	newSwapSecretRef,
+	reverseSwapSecrets
+} from './secrets';
 import { SubmarineSwapClient } from './submarine-client';
 import {
 	assertNativeSegwit,
@@ -48,6 +53,7 @@ import {
 	ISwapFunder,
 	ISwapInvoiceSource,
 	ISwapLightningPayer,
+	ISwapSecretProvider,
 	SwapError,
 	isTerminalReverseSwapState,
 	resolvePolicy
@@ -62,6 +68,12 @@ export interface ISwapClientOptions {
 	/** Sends a submarine swap's coins; omit to fund by hand (attachFunding). */
 	funder?: ISwapFunder;
 	chain?: ISwapChain;
+	/**
+	 * The host's wallet, asked for each swap's claim key, preimage and
+	 * refund key. A derived record stores the provider and derivation id.
+	 * Without one the record stores the secrets inline.
+	 */
+	secrets?: ISwapSecretProvider;
 	storage?: IWalletDataStorage;
 	/**
 	 * Refuse to create a swap whose record would live in ephemeral storage
@@ -108,9 +120,9 @@ export interface IReverseSwapCreateParams {
 	amountSat: Sats;
 	/** The most to pay above the amount (sat); default 3% plus 1000. */
 	maxTotalFeeSat?: Sats;
-	/** 32-byte claim private key; random unless given. */
+	/** 32-byte claim private key; random unless given. Refused with `swaps.secrets`. */
 	claimKey?: Buffer;
-	/** 32-byte preimage; random unless given. */
+	/** 32-byte preimage; random unless given. Refused with `swaps.secrets`. */
 	preimage?: Buffer;
 	/** Native-segwit output script the claim pays; default the payer's wallet. */
 	destinationScript?: Buffer;
@@ -262,6 +274,7 @@ export class ReverseSwapClient {
 			chain,
 			store: this.store,
 			policy: this.policy,
+			secrets: this.options.secrets,
 			log: this.log,
 			notify: (change): void =>
 				deliverIsolated(this.listeners, change, (err) =>
@@ -294,23 +307,37 @@ export class ReverseSwapClient {
 	): Promise<ReverseSwap> {
 		const peer = assertPubkeyHex(providerPubkeyHex, 'provider pubkey');
 		const { payer, chain } = this.deps();
+		const secrets = this.options.secrets;
 		if (this.options.refuseEphemeralStorage ?? !this.options.storage) {
 			throw new EphemeralStorageError(
-				'a reverse swap (its claim key and preimage)'
+				secrets
+					? 'a reverse swap (the id its claim key and preimage derive from)'
+					: 'a reverse swap (its claim key and preimage)'
 			);
 		}
 		const amountSat = swapSats(params.amountSat, 'amountSat');
 		if (amountSat <= 0n)
 			throw new SwapError('amountSat must be positive', 'policy');
 		const maxTotalFeeSat = swapFeeCeiling(amountSat, params.maxTotalFeeSat);
-		const preimage = params.preimage
-			? Buffer.from(params.preimage)
-			: crypto.randomBytes(32);
+		if (
+			secrets &&
+			(params.preimage !== undefined || params.claimKey !== undefined)
+		) {
+			throw new SwapError(
+				'With swaps.secrets, the provider must derive both the claim key and the preimage',
+				'policy'
+			);
+		}
+		// The payment hash and public key go out before the provider assigns a swap id.
+		const ref = secrets && newSwapSecretRef(secrets);
+		const preimage = ref
+			? await deriveSwapSecret(secrets!, ref.idHex, 'preimage')
+			: Buffer.from(params.preimage ?? crypto.randomBytes(32));
 		if (preimage.length !== 32)
 			throw new SwapError('preimage must be 32 bytes', 'policy');
-		const claimKey = params.claimKey
-			? Buffer.from(params.claimKey)
-			: crypto.randomBytes(32);
+		const claimKey = ref
+			? await deriveSwapSecret(secrets!, ref.idHex, 'claim')
+			: Buffer.from(params.claimKey ?? crypto.randomBytes(32));
 		if (!bcrypto.isValidPrivateKey(claimKey))
 			throw new SwapError('claimKey is not a valid scalar', 'policy');
 		const paymentHash = crypto.createHash('sha256').update(preimage).digest();
@@ -390,8 +417,13 @@ export class ReverseSwapClient {
 			createdAt: Date.now(),
 			createdHeight: currentHeight,
 			paymentHashHex: paymentHash.toString('hex'),
-			preimageHex: preimage.toString('hex'),
-			claimPrivkeyHex: claimKey.toString('hex'),
+			// Either the record carries the secrets or it names what derives them.
+			...(ref
+				? { secrets: ref }
+				: {
+						preimageHex: preimage.toString('hex'),
+						claimPrivkeyHex: claimKey.toString('hex')
+				  }),
 			claimPubkeyHex: claimPubkey.toString('hex'),
 			refundPubkeyHex: terms.htlc.refundPublicKey.toString('hex'),
 			refundHeight: terms.htlc.refundHeight,
@@ -434,7 +466,9 @@ export class ReverseSwapClient {
 	 * After a restart: every record is re-checked against the node and the
 	 * chain. A CREATED record whose payment the node knows nothing about is
 	 * reported, and paid only when asked (`pay: true`); `run: true` starts
-	 * the loops for everything unresolved.
+	 * the loops for everything unresolved. A record naming a secret provider
+	 * this client was not given is reported as an error and left alone: it
+	 * belongs to another wallet, and nothing here could claim it.
 	 */
 	async resume(
 		opts: { pay?: boolean; run?: boolean } = {}
@@ -452,6 +486,7 @@ export class ReverseSwapClient {
 			}
 			try {
 				const swap = this.wrap(record);
+				await reverseSwapSecrets(record, this.options.secrets);
 				if (record.state === 'CREATED') {
 					const { payer, chain } = this.deps();
 					const known = await payer.trackPayment(

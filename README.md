@@ -193,7 +193,26 @@ Use the provider's full URI, including its relay hint. Discovery defaults off. A
 
 ## Recover a swap
 
-Keep one ledger per wallet and network, run one writer per ledger, and back it up with your keys. The file contains claim or refund private keys and may contain preimages. Log swap IDs and states, and keep full records private.
+Keep one ledger per wallet and network, run one writer per ledger, and back it up with your keys. By default the ledger contains private claim or refund keys and may contain preimages. Log swap IDs and states, and keep full records private.
+
+<details>
+<summary>Keep swap recovery keys in your wallet or a separate seed file</summary>
+
+Pass `secrets` to `createLndClient` or `createClnClient`, or `swaps.secrets` to `BeignetClient`. New records store a derivation reference. Your wallet can implement `ISwapSecretProvider`, or you can use `FileSecretProvider` with a dedicated seed. Provision the seed once when setting up the wallet.
+
+```js
+import { FileSecretProvider } from 'roux';
+
+FileSecretProvider.create('./regtest-lnd-swap.seed');
+```
+
+On each startup, pass `secrets: new FileSecretProvider('./regtest-lnd-swap.seed')` in your client options. Back up **both the original seed and the ledger**. Restore both before resuming swaps. A replacement seed cannot sign for existing contracts. The seed file is created with mode 0600 on POSIX systems. On Windows, restrict access with the file's ACL.
+
+Existing swaps keep using their original keys. Once a ledger contains seed-backed records, keep all readers and writers on a version of Roux that supports them. Protect the ledger as well as the seed. It can contain earlier keys, invoices and signed claims that reveal the preimage after broadcast. [Secret provider interface](src/swaps/types.ts)
+
+If someone else will pay a reverse swap invoice, call `await swap.expectExternalPayment()` before showing them the invoice. Roux checks that your wallet can claim the funds.
+
+</details>
 
 On application restart, restore the same wallet, storage, peer identity and network. Reconnect to the provider and call `resume()` before creating another swap. The following runs inside your long-lived application. With `run: true`, recovery starts background work for swaps it can continue and returns a report.
 

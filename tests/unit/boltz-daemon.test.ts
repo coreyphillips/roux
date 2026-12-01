@@ -292,15 +292,33 @@ describe('roux-boltzd over gRPC', function () {
 	});
 
 	it('CreateReverseSwap waits for the claim when zero-conf is asked without return_immediately, as boltzd does', async function () {
-		const pending = s.call<CreateReverseSwapResponse>('CreateReverseSwap', {
-			amount: 100_000 + providerFee(100_000),
-			accept_zero_conf: true
-		});
+		s.chain.failNextBroadcasts = Infinity;
+		let answered = false;
+		const pending = s
+			.call<CreateReverseSwapResponse>('CreateReverseSwap', {
+				amount: 100_000 + providerFee(100_000),
+				accept_zero_conf: true
+			})
+			.then((response) => {
+				answered = true;
+				return response;
+			});
 		await waitFor(() => s.payer.calls.length === 1, 'the node pays');
 		const [swap] = s.client.swaps.reverse.list();
 		s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		await waitFor(
+			() => !!swap.record().lastError,
+			'the claim broadcast is rejected'
+		);
+		const info = await s.call<GetSwapInfoResponse>('GetSwapInfo', {
+			swap_id: swap.swapIdHex
+		});
+		expect(info.reverse_swap!.claim_transaction_id).to.equal('');
+		expect(answered).to.equal(false);
+		s.chain.failNextBroadcasts = 0;
 		const created = await pending;
 		expect(created.id).to.equal(swap.swapIdHex);
+		expect(s.chain.broadcasts).to.include(created.claim_transaction_id);
 		expect(created.claim_transaction_id).to.equal(
 			swap.record().claim!.attempts[0].txidHex
 		);

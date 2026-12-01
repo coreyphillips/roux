@@ -5,13 +5,11 @@
  * (which coin was offered to which request, the offer bytes, the witness
  * once it left, the receipt once it arrived) holds no private key: the
  * witness is public the moment the transaction is broadcast, though the
- * records do say what this device paid and to whom. The reverse SWAP record
- * (swaps/store.ts) is different: it holds the claim private key and the
- * preimage, because a claim after a crash needs exactly those. A host that
- * runs swaps must treat the storage it hands roux as a wallet file:
- * encrypt it at rest, restrict its mode, back it up. beignet keeps its own
- * records in its encrypted wallet store; roux has no wallet of its own,
- * so the host chooses.
+ * records do say what this device paid and to whom. By default, swap
+ * records also hold private claim or refund keys and reverse preimages.
+ * Protect the ledger as a wallet file. A host that supplies `swaps.secrets`
+ * derives those values from its own seed for new swaps. Both the ledger
+ * and the seed must survive a restart.
  */
 
 import * as fs from 'fs';

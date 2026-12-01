@@ -21,16 +21,18 @@ Use Node 22 from 22.23.4, Node 24 from 24.22.1, or Node 26.12.1 and later. Both 
 
 ## Get a swap quote
 
-A quote needs only a provider address and its Bitcoin network. You can try this step without a wallet, node credentials or funds. Save this as **`quote.mjs`**.
+Save this as **`quote.mjs`**. It requests a reverse swap quote from the maintainer's mainnet Beignet node over Iroh. You can run it without a wallet, credentials or funds.
 
 ```js
 import { BeignetClient, NoisePeerLink } from 'roux';
 
-const network = process.env.NETWORK;
+const network = process.env.NETWORK ?? 'mainnet';
+const provider = process.env.BEIGNET_PROVIDER ??
+  '025501f56b72e7b999443b836ae1bff4c6fff514943d3f6677302a9189949bd99c@iroh:8ec01f040891cb3f9973a1f6139d36c24a4e42b2939186e1508848fc09f8a640?relay=https%3A%2F%2Fuse1-1.relay.n0.iroh.link.%2F';
 const client = new BeignetClient({ network, link: new NoisePeerLink({ network }) });
 
 try {
-  const { pubkeyHex } = await client.connect(process.env.BEIGNET_PROVIDER);
+  const { pubkeyHex } = await client.connect(provider);
   const quote = await client.swaps.quote(pubkeyHex, {
     direction: 'reverse',
     amountSat: 100_000n,
@@ -46,11 +48,8 @@ try {
 }
 ```
 
-Run it with the maintainer's **mainnet Beignet node** over Iroh. Keep the encoded relay URL and the shell quotes.
-
 ```sh
-export BEIGNET_PROVIDER='025501f56b72e7b999443b836ae1bff4c6fff514943d3f6677302a9189949bd99c@iroh:8ec01f040891cb3f9973a1f6139d36c24a4e42b2939186e1508848fc09f8a640?relay=https%3A%2F%2Fuse1-1.relay.n0.iroh.link.%2F'
-NETWORK=mainnet node quote.mjs
+node quote.mjs
 ```
 
 For a 100,000 sat contract, this node returned the following quote. Fees can change between requests.
@@ -60,7 +59,7 @@ Provider fee (sat) 300
 Lightning invoice (msat) 100300000
 ```
 
-Change `direction` to `'submarine'` for an on-chain to Lightning quote. To discover the supported range, omit `amountSat` and read `quote.minSwapSat` and `quote.maxSwapSat`.
+To use your own node, set `BEIGNET_PROVIDER` to its full pairing URI and `NETWORK` to its Bitcoin network. Change `direction` to `'submarine'` for an on-chain to Lightning quote. To discover the supported range, omit `amountSat` and read `quote.minSwapSat` and `quote.maxSwapSat`.
 
 <details>
 <summary>Use the same node over Tor</summary>

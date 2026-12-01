@@ -21,7 +21,10 @@ interface IFakeLnd {
 	close(): Promise<void>;
 }
 
-async function fakeLnd(macaroon: string): Promise<IFakeLnd> {
+async function fakeLnd(
+	macaroon: string,
+	servePeers?: (res: http.ServerResponse) => boolean
+): Promise<IFakeLnd> {
 	const calls: IFakeLnd['calls'] = [];
 	const peers = new Set<string>();
 	const subscribers = new Set<http.ServerResponse>();
@@ -44,6 +47,7 @@ async function fakeLnd(macaroon: string): Promise<IFakeLnd> {
 				return json({ identity_pubkey: OUR_ID, alias: 'fake-lnd' });
 			}
 			if (req.method === 'GET' && req.url === '/v1/peers') {
+				if (servePeers?.(res)) return;
 				return json({ peers: [...peers].map((pub_key) => ({ pub_key })) });
 			}
 			if (req.method === 'POST' && req.url === '/v1/peers') {
@@ -173,6 +177,49 @@ describe('LndPeerLink over a fake LND REST API', function () {
 			]);
 			expect(quote.accepted).to.equal(true);
 			expect(quote.fundingSats).to.equal(30_000n);
+		} finally {
+			await link.close();
+			await lnd.close();
+		}
+	});
+
+	it('joins concurrent opens through peer refresh and retries failed initialization', async () => {
+		let pending: http.ServerResponse | undefined;
+		let fail = true;
+		const lnd = await fakeLnd('cafe', (res) => {
+			if (fail) pending = res;
+			return fail;
+		});
+		const link = new LndPeerLink({
+			host: '127.0.0.1',
+			port: lnd.port,
+			https: false,
+			macaroonHex: 'cafe'
+		});
+		try {
+			const first = link.open();
+			await waitFor(() => !!pending, 'first peer refresh');
+			expect(() => link.nodeIdHex()).to.throw(/has not completed/);
+			const both = Promise.allSettled([first, link.open()]);
+			pending!.writeHead(503).end('{}');
+			expect((await both).map((result) => result.status)).to.deep.equal([
+				'rejected',
+				'rejected'
+			]);
+			expect(
+				lnd.calls.filter((call) => call.path === '/v1/getinfo')
+			).to.have.length(1);
+			fail = false;
+			await Promise.all([link.open(), link.open()]);
+			expect(link.nodeIdHex()).to.equal(OUR_ID);
+			await waitFor(
+				() =>
+					lnd.calls.some((call) => call.path === '/v1/custommessage/subscribe'),
+				'one subscription after retry'
+			);
+			expect(
+				lnd.calls.filter((call) => call.path === '/v1/custommessage/subscribe')
+			).to.have.length(1);
 		} finally {
 			await link.close();
 			await lnd.close();

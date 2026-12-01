@@ -60,8 +60,8 @@ export function toSats(value: Sats, what: string): bigint {
 		if (value < 0n) throw new Error(`${what} must not be negative`);
 		return value;
 	}
-	if (!Number.isInteger(value) || value < 0) {
-		throw new Error(`${what} must be a non-negative integer`);
+	if (!Number.isSafeInteger(value) || value < 0) {
+		throw new Error(`${what} must be a non-negative safe integer or bigint`);
 	}
 	return BigInt(value);
 }

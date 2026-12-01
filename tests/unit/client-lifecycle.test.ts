@@ -6,9 +6,13 @@
  */
 
 import { expect } from 'chai';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
 import {
 	BeignetClient,
 	EphemeralStorageError,
+	FileStorage,
 	MemoryStorage,
 	ReverseSwapStore,
 	createClnClient,
@@ -106,6 +110,38 @@ describe('BeignetClient records and lifecycle', function () {
 			JSON.stringify({ version: 3, swaps: {} })
 		);
 		expect(() => new ReverseSwapStore(storage).restore()).to.throw(/version 1/);
+		for (const raw of [
+			'',
+			'{"version":1,"swaps":[]}',
+			'{"version":1,"swaps":{"bad":null}}'
+		]) {
+			saved.set(REVERSE_SWAP_STORAGE_KEY, raw);
+			expect(() => store.restore()).to.throw(/damaged/);
+			expect(saved.get(REVERSE_SWAP_STORAGE_KEY)).to.equal(raw);
+		}
+	});
+
+	it('preserves wallet rows across file handles and refuses to overwrite malformed wallet files', function () {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roux-wallet-'));
+		try {
+			const file = path.join(dir, 'wallet.json');
+			const first = new FileStorage(file);
+			const second = new FileStorage(file);
+			expect(first.loadWalletData('reverse')).to.equal(null);
+			second.saveWalletData('submarine', 'refund state');
+			first.saveWalletData('reverse', 'claim state');
+			expect(first.loadWalletData('submarine')).to.equal('refund state');
+			expect(second.loadWalletData('reverse')).to.equal('claim state');
+			for (const raw of ['[]', 'null', '{"submarine":42}']) {
+				fs.writeFileSync(file, raw);
+				expect(() => first.saveWalletData('reverse', 'replacement')).to.throw(
+					/storage file/
+				);
+				expect(fs.readFileSync(file, 'utf8')).to.equal(raw);
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it('announces every persisted state change and close() waits for the pass in flight', async function () {

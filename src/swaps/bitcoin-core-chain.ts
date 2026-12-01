@@ -74,6 +74,7 @@ export class BitcoinCoreChain implements ISwapChain {
 				},
 				(res) => {
 					let text = '';
+					res.on('error', reject);
 					res.on('data', (chunk: Buffer) => {
 						text += chunk.toString();
 					});
@@ -122,6 +123,7 @@ export class BitcoinCoreChain implements ISwapChain {
 				'hex'
 			);
 		} catch (err) {
+			if (!(err instanceof BitcoinCoreRpcError && err.code === -5)) throw err;
 			const known = this.blockOf.get(txidHex);
 			if (!known && (heightHint === undefined || heightHint <= 0)) return null;
 			try {
@@ -135,8 +137,18 @@ export class BitcoinCoreChain implements ISwapChain {
 					]),
 					'hex'
 				);
-			} catch {
-				this.log('core_tx_unavailable', { txid: txidHex, error: String(err) });
+			} catch (lookupError) {
+				if (
+					!(
+						lookupError instanceof BitcoinCoreRpcError &&
+						[-5, -8].includes(lookupError.code)
+					)
+				)
+					throw lookupError;
+				this.log('core_tx_unavailable', {
+					txid: txidHex,
+					error: String(lookupError)
+				});
 				return null;
 			}
 		}
@@ -171,7 +183,8 @@ export class BitcoinCoreChain implements ISwapChain {
 				[txidHex, true]
 			);
 			return info.confirmations ?? 0;
-		} catch {
+		} catch (err) {
+			if (!(err instanceof BitcoinCoreRpcError && err.code === -5)) throw err;
 			/* not in the mempool, and no txindex: try by block */
 		}
 		const blockHash =
@@ -179,12 +192,18 @@ export class BitcoinCoreChain implements ISwapChain {
 			(await this.locateBlock(txidHex, heightHint));
 		if (!blockHash) return null;
 		try {
-			const info = await this.rpc<{ confirmations?: number }>(
-				'getrawtransaction',
-				[txidHex, true, blockHash]
-			);
+			const info = await this.rpc<{
+				confirmations?: number;
+				in_active_chain?: boolean;
+			}>('getrawtransaction', [txidHex, true, blockHash]);
+			if (info.in_active_chain === false) {
+				this.blockOf.delete(txidHex);
+				return null;
+			}
 			return info.confirmations ?? 0;
-		} catch {
+		} catch (err) {
+			if (!(err instanceof BitcoinCoreRpcError && err.code === -5)) throw err;
+			this.blockOf.delete(txidHex);
 			return null;
 		}
 	}
@@ -265,7 +284,11 @@ export class BitcoinCoreChain implements ISwapChain {
 		} catch (err) {
 			// Already known to the node: the same bytes are already out.
 			const msg = err instanceof Error ? err.message : String(err);
-			if (/already|txn-already-known|already in block chain/i.test(msg)) {
+			if (
+				err instanceof BitcoinCoreRpcError &&
+				(err.code === -27 ||
+					/txn-already-known|txn-already-in-mempool/i.test(msg))
+			) {
 				const { Transaction } = await import('bitcoinjs-lib');
 				return Transaction.fromHex(rawHex).getId();
 			}

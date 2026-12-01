@@ -2,6 +2,7 @@
 	"name": "roux",
 	"version": "0.1.0",
 	"description": "Client for beignet JIT inbound liquidity, direct-funding payments and swaps in both directions from supported wallets and Lightning applications.",
+	"type": "commonjs",
 	"main": "dist/index.js",
 	"types": "dist/index.d.ts",
 	"exports": {
@@ -25,6 +26,10 @@
 			"types": "./dist/storage.d.ts",
 			"default": "./dist/storage.js"
 		},
+		"./boltz": {
+			"types": "./dist/boltz/index.d.ts",
+			"default": "./dist/boltz/index.js"
+		},
 		"./package.json": "./package.json"
 	},
 	"repository": {
@@ -35,33 +40,47 @@
 	"bugs": {
 		"url": "https://github.com/coreyphillips/roux/issues"
 	},
+	"bin": {
+		"roux-boltzd": "dist/boltz/bin.js"
+	},
 	"files": [
 		"dist/",
+		"proto/",
 		"README.md",
 		"LICENSE"
 	],
 	"scripts": {
 		"build": "tsc -p tsconfig.json",
+		"prepare": "npm run build",
 		"tsc:check": "tsc -p tsconfig.json --noEmit",
 		"tsc:check:tests": "tsc -p tsconfig.test.json --noEmit",
 		"lint": "eslint . --ext .ts",
-		"test": "TS_NODE_TRANSPILE_ONLY=1 mocha --exit --timeout 60000 -r ts-node/register 'tests/**/*.test.ts'",
-		"test:unit": "TS_NODE_TRANSPILE_ONLY=1 mocha --exit --timeout 20000 -r ts-node/register 'tests/unit/**/*.test.ts'",
-		"test:wire": "TS_NODE_TRANSPILE_ONLY=1 mocha --exit --timeout 60000 -r ts-node/register 'tests/wire/**/*.test.ts'",
-		"example:lnd-jit": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/lnd-jit-invoice.ts",
-		"example:ldk-jit": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/ldk-jit-invoice.ts",
-		"example:ldk-pay": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/ldk-pay-request.ts",
-		"example:pay": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/bare-coin-pay-request.ts",
-		"test:funding:live": "TS_NODE_TRANSPILE_ONLY=1 mocha --exit --timeout 180000 -r ts-node/register tests/wire/cln-funding-live.test.ts",
-		"test:live": "TS_NODE_TRANSPILE_ONLY=1 mocha --exit --timeout 120000 -r ts-node/register 'tests/wire/lnd-jit-live.test.ts' 'tests/wire/lnd-pay-live.test.ts' 'tests/wire/cln-pay-live.test.ts'",
-		"example:lnd-pay": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/lnd-pay-request.ts",
-		"example:cln-pay": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/cln-pay-request.ts",
-		"example:lnd-reverse-swap": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/lnd-reverse-swap.ts",
-		"example:cln-reverse-swap": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/cln-reverse-swap.ts",
-		"example:lnd-submarine-swap": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/lnd-submarine-swap.ts",
-		"example:cln-submarine-swap": "TS_NODE_TRANSPILE_ONLY=1 ts-node example/cln-submarine-swap.ts",
-		"test:swap:live": "TS_NODE_TRANSPILE_ONLY=1 mocha --exit --timeout 900000 -r ts-node/register 'tests/wire/lnd-reverse-swap-live.test.ts' 'tests/wire/cln-reverse-swap-live.test.ts' 'tests/wire/lnd-submarine-swap-live.test.ts' 'tests/wire/cln-submarine-swap-live.test.ts'",
-		"link:beignet": "npm link ../synonym/beignet"
+		"test": "mocha --exit --timeout 60000 'tests/**/*.test.ts'",
+		"test:unit": "mocha --exit --timeout 20000 'tests/unit/**/*.test.ts'",
+		"test:wire": "mocha --exit --timeout 60000 'tests/wire/**/*.test.ts'",
+		"example:lnd-jit": "ts-node --transpile-only example/lnd-jit-invoice.ts",
+		"example:ldk-jit": "ts-node --transpile-only example/ldk-jit-invoice.ts",
+		"example:ldk-pay": "ts-node --transpile-only example/ldk-pay-request.ts",
+		"example:pay": "ts-node --transpile-only example/bare-coin-pay-request.ts",
+		"test:funding:live": "mocha --exit --timeout 180000 tests/wire/cln-funding-live.test.ts",
+		"test:live": "mocha --exit --timeout 120000 'tests/wire/lnd-jit-live.test.ts' 'tests/wire/lnd-pay-live.test.ts' 'tests/wire/cln-pay-live.test.ts'",
+		"example:lnd-pay": "ts-node --transpile-only example/lnd-pay-request.ts",
+		"example:cln-pay": "ts-node --transpile-only example/cln-pay-request.ts",
+		"example:lnd-reverse-swap": "ts-node --transpile-only example/lnd-reverse-swap.ts",
+		"example:cln-reverse-swap": "ts-node --transpile-only example/cln-reverse-swap.ts",
+		"example:lnd-submarine-swap": "ts-node --transpile-only example/lnd-submarine-swap.ts",
+		"example:cln-submarine-swap": "ts-node --transpile-only example/cln-submarine-swap.ts",
+		"boltzd": "ts-node --transpile-only src/boltz/bin.ts",
+		"test:swap:live": "mocha --exit --timeout 900000 'tests/wire/lnd-reverse-swap-live.test.ts' 'tests/wire/cln-reverse-swap-live.test.ts' 'tests/wire/lnd-submarine-swap-live.test.ts' 'tests/wire/cln-submarine-swap-live.test.ts'",
+		"link:beignet": "npm install --no-save --package-lock=false --install-links=false ../beignet"
+	},
+	"mocha": {
+		"node-option": [
+			"no-strip-types"
+		],
+		"require": [
+			"ts-node/register/transpile-only"
+		]
 	},
 	"keywords": [
 		"beignet",
@@ -74,17 +93,22 @@
 		"bolt8",
 		"swap",
 		"reverse-swap",
-		"submarine-swap"
+		"submarine-swap",
+		"boltz",
+		"boltz-client"
 	],
 	"author": "coreyphillips",
 	"license": "MIT",
 	"engines": {
-		"node": ">=18.0.0"
+		"node": "^22.23.4 || ^24.22.1 || >=26.12.1"
 	},
 	"dependencies": {
 		"@bitcoinerlab/secp256k1": "1.0.5",
-		"beignet": "^0.16.0",
-		"bitcoinjs-lib": "6.1.4"
+		"@grpc/grpc-js": "1.14.5",
+		"@grpc/proto-loader": "0.8.1",
+		"beignet": "^0.46.2",
+		"bitcoinjs-lib": "6.1.10",
+		"smol-toml": "1.8.0"
 	},
 	"peerDependencies": {
 		"ws": ">=8"

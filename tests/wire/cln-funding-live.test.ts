@@ -372,9 +372,6 @@ describe('CLN pays into a real beignet channel and receives chain confirmation (
 				['receiver', receiver],
 				['liquidity', liquidity]
 			] as const) {
-				node.on('error', (error: unknown) => {
-					errors.push(`${label}: ${String(error)}`);
-				});
 				node.on('node:error', (error: { code?: string; message?: string }) => {
 					errors.push(`${label}: ${error.code}: ${error.message}`);
 				});

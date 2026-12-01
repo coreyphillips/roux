@@ -17,6 +17,8 @@ export interface IExchangeParams<T> {
 	decode: (payload: Buffer) => T;
 	timeoutMs: number;
 	timeoutMessage: string;
+	/** Construct a protocol-specific timeout error when needed. */
+	timeoutError?: (message: string) => Error;
 }
 
 export function exchange<T extends { requestId: Buffer }>(
@@ -28,9 +30,11 @@ export function exchange<T extends { requestId: Buffer }>(
 		let unsubscribe: () => void = () => undefined;
 		const timer = setTimeout(() => {
 			unsubscribe();
-			reject(new Error(params.timeoutMessage));
+			reject(
+				params.timeoutError?.(params.timeoutMessage) ??
+					new Error(params.timeoutMessage)
+			);
 		}, params.timeoutMs);
-		timer.unref?.();
 		const onMessage = (msg: ICustomMessage): void => {
 			if (msg.peerPubkey.toLowerCase() !== peerHex) return;
 			if (msg.subtype !== params.replySubtype) return;
@@ -47,8 +51,8 @@ export function exchange<T extends { requestId: Buffer }>(
 			unsubscribe();
 			resolve(decoded);
 		};
-		unsubscribe = link.onCustomMessage(onMessage);
 		try {
+			unsubscribe = link.onCustomMessage(onMessage);
 			link.sendCustomMessage(
 				peerHex,
 				params.requestSubtype,

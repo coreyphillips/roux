@@ -1,10 +1,10 @@
 /**
  * Node URI parsing. The same `pubkey@host:port` form every Lightning
- * implementation prints, plus beignet's `pubkey@ws://host:port` and
- * `pubkey@wss://host:port` WebSocket forms.
+ * implementation prints, plus Beignet's WebSocket and Iroh pairing URIs.
  */
 
 import { transport } from 'beignet/lightning';
+import { assertPubkeyHex } from './types';
 
 export interface INodeUri {
 	/** 33-byte compressed public key, lowercase hex. */
@@ -13,6 +13,8 @@ export interface INodeUri {
 	port: number;
 	/** Set when the URI names a WebSocket endpoint rather than plain TCP. */
 	webSocketUrl?: string;
+	/** The endpoint identity and optional relay from a Beignet Iroh pairing URI. */
+	iroh?: transport.IIrohAddress;
 }
 
 /**
@@ -20,14 +22,21 @@ export interface INodeUri {
  * address fails before anything dials it.
  */
 export function parseNodeUri(uri: string): INodeUri {
-	const parsed = transport.parsePeerUri(uri.trim());
+	const value = uri.trim();
+	const parsed = transport.parsePeerUri(value);
 	const out: INodeUri = {
-		pubkeyHex: parsed.pubkey,
+		pubkeyHex: assertPubkeyHex(parsed.pubkey, 'node pubkey'),
 		host: parsed.host,
 		port: parsed.port
 	};
 	if (parsed.transport?.type === 'ws') {
 		out.webSocketUrl = parsed.transport.url;
+	} else if (parsed.transport?.type === 'iroh') {
+		out.iroh = { endpointId: parsed.host };
+		if (parsed.transport.relayUrl)
+			out.iroh.relayUrl = parsed.transport.relayUrl;
+	} else if (!/^\d+$/.test(value.slice(value.lastIndexOf(':') + 1))) {
+		throw new Error('Invalid TCP port in node URI');
 	}
 	return out;
 }

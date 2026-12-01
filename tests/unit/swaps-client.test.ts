@@ -8,7 +8,14 @@
 import { expect } from 'chai';
 import crypto from 'crypto';
 import { swaps } from 'beignet/lightning';
-import { BeignetClient, MemoryStorage, SwapClient, SwapError } from '../../src';
+import {
+	BeignetClient,
+	EphemeralStorageError,
+	MemoryStorage,
+	resolvePolicy,
+	SwapClient,
+	SwapError
+} from '../../src';
 import { REVERSE_SWAP_STORAGE_KEY } from '../../src/swaps/store';
 import { FakeProvider, IFakeProviderKnobs } from '../swaps/fake-provider';
 import { linkPair } from '../swaps/fake-link';
@@ -97,6 +104,8 @@ describe('SwapClient quote and create', function () {
 		} catch (err) {
 			failed = err;
 		}
+		expect(failed).to.be.instanceOf(SwapError);
+		expect((failed as SwapError).code).to.equal('timeout');
 		expect(String(failed)).to.match(/did not answer/);
 		expect(s.client.reverse.list()).to.have.length(0);
 	});
@@ -200,6 +209,127 @@ describe('SwapClient quote and create', function () {
 		}
 		expect((failed as SwapError).code).to.equal('not_configured');
 		expect(String(failed)).to.match(/payer/).and.match(/chain/);
+	});
+
+	it('judges quote fees against the same ceiling as create', async function () {
+		const s = scene({ flatFeeSat: 10_000n });
+		for (const direction of ['reverse', 'submarine'] as const) {
+			const params = { direction, amountSat: 100_000 };
+			expect(
+				(await s.client.quote(s.provider.id, params)).withinPolicy
+			).to.equal(false);
+			expect(
+				(
+					await s.client.quote(s.provider.id, {
+						...params,
+						maxTotalFeeSat: 20_000
+					})
+				).withinPolicy
+			).to.equal(true);
+		}
+	});
+
+	it('validates wire amounts and reply timeouts before sending', async function () {
+		const s = scene();
+		for (const params of [
+			{ amountSat: Number.MAX_SAFE_INTEGER + 1 },
+			{ amountSat: 1n << 64n },
+			{ amountSat: -1 },
+			{ timeoutMs: 0 },
+			{ timeoutMs: Infinity }
+		]) {
+			await s.client
+				.quote(s.provider.id, { direction: 'reverse', ...params })
+				.then(
+					() => expect.fail('expected a validation error'),
+					(err: SwapError) => expect(err.code).to.equal('policy')
+				);
+		}
+		expect(s.provider.received).to.have.length(0);
+	});
+
+	it('requires explicit storage before creating either direction on a standalone client', async function () {
+		const { client: link, provider: providerLink } = linkPair();
+		const provider = new FakeProvider(providerLink);
+		const client = new SwapClient({
+			link,
+			network: 'regtest',
+			payer: new FakePayer(),
+			chain: new MockChain()
+		});
+		for (const lane of [client.reverse, client.submarine]) {
+			await lane.create(provider.id, { amountSat: 100_000 }).then(
+				() => expect.fail('expected a storage error'),
+				(err: Error) => expect(err).to.be.instanceOf(EphemeralStorageError)
+			);
+		}
+		expect(provider.received).to.have.length(0);
+		expect(
+			(await client.quote(provider.id, { direction: 'submarine' })).accepted
+		).to.equal(true);
+	});
+
+	it('keeps delivering changes when an earlier subscriber throws', async function () {
+		const s = scene();
+		const observed: string[] = [];
+		for (const lane of [s.client.reverse, s.client.submarine]) {
+			lane.onChange(() => {
+				throw new Error('observer failed');
+			});
+			lane.onChange((change) => observed.push(change.to));
+		}
+		const reverse = await s.client.reverse.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		const submarine = await s.client.submarine.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		reverse.expectExternalPayment();
+		submarine.markCancelled();
+		expect(observed).to.deep.equal(['PAYING', 'CANCELLED']);
+		expect(
+			s.logs.filter((log) => log.action === 'swap_listener_failed')
+		).to.have.length(2);
+	});
+
+	it('reports records on another network without touching the payer or funder', async function () {
+		const s = scene();
+		const rev = await s.client.reverse.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		const sub = await s.client.submarine.create(s.provider.id, {
+			amountSat: 100_000
+		});
+		const client = new SwapClient({
+			link: linkPair().client,
+			network: 'mainnet',
+			storage: s.storage,
+			chain: s.chain,
+			payer: s.payer
+		});
+		expect(
+			(await client.reverse.resume({ pay: true })).errors[0].swapIdHex
+		).to.equal(rev.swapIdHex);
+		expect(
+			(await client.submarine.resume({ fund: true })).errors[0].swapIdHex
+		).to.equal(sub.swapIdHex);
+		expect(() => client.reverse.get(rev.swapIdHex)).to.throw(
+			/belongs to regtest/
+		);
+		expect(s.payer.tracked).to.have.length(0);
+		expect(s.payer.lookups).to.have.length(0);
+	});
+
+	it('rejects malformed numeric policy during setup', function () {
+		for (const policy of [
+			{ claimSafetyBlocks: NaN },
+			{ maxRefundDeltaBlocks: Infinity },
+			{ maxLightningFeePpm: 0.25 },
+			{ submarineFeeSlackSat: -1n },
+			{ defaultFeeRateSatPerVb: Infinity }
+		]) {
+			expect(() => resolvePolicy(policy)).to.throw(SwapError);
+		}
 	});
 
 	it('rejects a policy without a confirmation floor', function () {

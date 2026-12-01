@@ -343,7 +343,9 @@ describe('ClnWallet over a fake clnrest', function () {
 					0,
 					0xfffffffd,
 					coin.script,
-					BigInt(coin.valueSat)
+					BigInt(coin.valueSat),
+					crypto.randomBytes(32),
+					coin.pubkey
 				);
 				let rejected = false;
 				try {

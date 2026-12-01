@@ -5,15 +5,11 @@
  * (which coin was offered to which request, the offer bytes, the witness
  * once it left, the receipt once it arrived) holds no private key: the
  * witness is public the moment the transaction is broadcast, though the
- * records do say what this device paid and to whom. The reverse SWAP record
- * (swaps/store.ts) is different: it holds the claim private key and the
- * preimage, because a claim after a crash needs exactly those. A host that
- * runs swaps must therefore treat the storage it hands roux as a wallet
- * file: encrypt it at rest, restrict its mode, back it up. beignet keeps
- * its own records in its encrypted wallet store; roux has no wallet of its
- * own, so the host chooses. A host whose wallet can derive keys instead
- * passes `swaps.secrets` (swaps/secrets.ts) and the swap records stop
- * being secret, though they still have to be durable.
+ * records do say what this device paid and to whom. By default, swap
+ * records also hold private claim or refund keys and reverse preimages.
+ * Protect the ledger as a wallet file. A host that supplies `swaps.secrets`
+ * derives those values from its own seed for new swaps. Both the ledger
+ * and the seed must survive a restart.
  */
 
 import * as fs from 'fs';
@@ -51,24 +47,27 @@ export class MemoryStorage implements IWalletDataStorage {
  * the device is what stops a retry from paying twice.
  */
 export class FileStorage implements IWalletDataStorage {
-	private rows: Record<string, string> | null = null;
-
 	constructor(private readonly filePath: string) {}
 
 	private load(): Record<string, string> {
-		if (this.rows) return this.rows;
 		try {
 			const raw = fs.readFileSync(this.filePath, 'utf8');
 			const parsed = JSON.parse(raw) as unknown;
-			this.rows =
-				parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-					? (parsed as Record<string, string>)
-					: {};
+			if (
+				!parsed ||
+				typeof parsed !== 'object' ||
+				Array.isArray(parsed) ||
+				!Object.values(parsed).every((value) => typeof value === 'string')
+			) {
+				throw new Error(
+					'Invalid wallet storage file. Expected a map of string values.'
+				);
+			}
+			return Object.assign(Object.create(null), parsed);
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-			this.rows = {};
+			return Object.create(null);
 		}
-		return this.rows;
 	}
 
 	saveWalletData(key: string, value: string): void {
@@ -98,9 +97,9 @@ export function isEphemeralStorage(storage: IWalletDataStorage): boolean {
 export class EphemeralStorageError extends Error {
 	constructor(what: string) {
 		super(
-			`${what} needs durable storage: pass \`storage\` (FileStorage, or your ` +
-				"wallet's own) to BeignetClient, or set `allowEphemeralStorage: true` " +
-				'to accept that a crash forgets in-flight records'
+			`${what} needs durable storage. Pass FileStorage or your wallet's own storage. ` +
+				'For temporary records, explicitly pass MemoryStorage or set ' +
+				'`allowEphemeralStorage: true` on BeignetClient.'
 		);
 		this.name = 'EphemeralStorageError';
 	}

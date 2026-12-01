@@ -68,11 +68,13 @@ export class ClnPeerLink implements IPeerLink {
 	private stream: { close(): void } | null = null;
 	private refreshTimer: NodeJS.Timeout | null = null;
 	private opening: Promise<void> | null = null;
-	private closed = false;
+	private readonly shutdown = new AbortController();
+	private resubscribeTimer?: NodeJS.Timeout;
 
 	constructor(private readonly options: IClnPeerLinkOptions) {
 		this.ep = {
 			host: options.host,
+			signal: this.shutdown.signal,
 			port: options.port ?? 3010,
 			https: options.https,
 			ca: options.ca,
@@ -82,15 +84,24 @@ export class ClnPeerLink implements IPeerLink {
 		this.log = options.log ?? noopLog;
 	}
 
+	/** Read the node identity without opening the peer notification stream. */
+	async readNodeId(): Promise<string> {
+		const info = await this.rpc<{ id: string }>('getinfo', {});
+		return info.id.toLowerCase();
+	}
+
 	async open(): Promise<void> {
-		if (this.closed) throw new Error('link is closed');
-		if (this.nodeId) return;
+		this.shutdown.signal.throwIfAborted();
 		if (this.opening) return this.opening;
+		if (this.nodeId) return;
 		this.opening = (async (): Promise<void> => {
-			const info = await this.rpc<{ id: string }>('getinfo', {});
-			this.nodeId = info.id.toLowerCase();
+			const nodeId = await this.readNodeId();
 			await this.refreshPeers();
+			this.shutdown.signal.throwIfAborted();
 			await this.subscribe();
+			this.shutdown.signal.throwIfAborted();
+			if (!this.stream)
+				throw new Error('CLN notification stream closed during setup');
 			const every = this.options.peerRefreshMs ?? 10_000;
 			this.refreshTimer = setInterval(() => {
 				void this.refreshPeers().catch((err) =>
@@ -98,9 +109,13 @@ export class ClnPeerLink implements IPeerLink {
 				);
 			}, every);
 			this.refreshTimer.unref?.();
+			this.nodeId = nodeId;
 		})();
 		try {
 			await this.opening;
+		} catch (err) {
+			this.connected.clear();
+			throw err;
 		} finally {
 			this.opening = null;
 		}
@@ -158,7 +173,12 @@ export class ClnPeerLink implements IPeerLink {
 	}
 
 	async close(): Promise<void> {
-		this.closed = true;
+		if (this.shutdown.signal.aborted) return;
+		this.shutdown.abort(new Error('link is closed'));
+		clearTimeout(this.resubscribeTimer);
+		this.resubscribeTimer = undefined;
+		this.nodeId = null;
+		this.connected.clear();
 		if (this.refreshTimer) clearInterval(this.refreshTimer);
 		this.refreshTimer = null;
 		this.stream?.close();
@@ -176,46 +196,88 @@ export class ClnPeerLink implements IPeerLink {
 		const res = await this.rpc<{
 			peers?: Array<{ id: string; connected: boolean }>;
 		}>('listpeers', {});
+		this.shutdown.signal.throwIfAborted();
 		this.connected.clear();
 		for (const p of res.peers ?? []) {
 			if (p.connected) this.connected.add(p.id.toLowerCase());
 		}
 	}
 
+	private scheduleSubscription(): void {
+		if (this.shutdown.signal.aborted || this.resubscribeTimer) return;
+		this.resubscribeTimer = setTimeout(() => {
+			this.resubscribeTimer = undefined;
+			this.subscribe().catch((err) => {
+				if (this.shutdown.signal.aborted) return;
+				this.log('cln_notifications_not_ready', { error: String(err) });
+				this.scheduleSubscription();
+			});
+		}, this.options.resubscribeDelayMs ?? 2_000);
+		this.resubscribeTimer.unref?.();
+	}
+
 	private async subscribe(): Promise<void> {
-		if (this.closed) return;
+		this.shutdown.signal.throwIfAborted();
 		const source = this.options.notifications ?? this.defaultNotifications();
+		let detached = false;
+		let cancelWait: (() => void) | undefined;
 		const stream = source(
-			(event) => this.onEvent(event),
+			(event) => {
+				if (!detached && !this.shutdown.signal.aborted) this.onEvent(event);
+			},
 			(err) => {
-				if (err) this.log('cln_notifications_closed', { error: String(err) });
+				if (detached) return;
+				detached = true;
+				cancelWait?.();
 				this.stream = null;
-				if (this.closed) return;
-				const delay = this.options.resubscribeDelayMs ?? 2_000;
-				const t = setTimeout(() => void this.subscribe(), delay);
-				t.unref?.();
+				if (err) this.log('cln_notifications_closed', { error: String(err) });
+				// During startup the owner of open() can retry. Once open, keep
+				// the live link subscribed across a transport disconnect.
+				if (this.nodeId) this.scheduleSubscription();
 			}
 		);
-		this.stream = stream;
+		let closed = false;
+		const close = (): void => {
+			if (closed) return;
+			closed = true;
+			detached = true;
+			cancelWait?.();
+			stream.close();
+		};
+		if (detached || this.shutdown.signal.aborted) {
+			close();
+			throw new Error('CLN notification stream closed during setup');
+		}
+		this.stream = { close };
 		if (!stream.ready) return;
-		// A stream that never attaches must not hold open() hostage: the
-		// resubscribe path above retries it, and the link logs the wait.
 		const patience = this.options.notificationReadyMs ?? 5_000;
 		let timer: NodeJS.Timeout | undefined;
-		const lapsed = new Promise<'lapsed'>((resolve) => {
-			timer = setTimeout(() => resolve('lapsed'), patience);
-			timer.unref?.();
-		});
-		const outcome = await Promise.race([
-			stream.ready.then(
-				() => 'ready' as const,
-				() => 'failed' as const
-			),
-			lapsed
-		]);
-		clearTimeout(timer);
-		if (outcome !== 'ready') {
-			this.log('cln_notifications_not_ready', { outcome, waitedMs: patience });
+		try {
+			await Promise.race([
+				stream.ready,
+				new Promise<never>((_, reject) => {
+					cancelWait = (): void =>
+						reject(new Error('CLN notification stream closed during setup'));
+					timer = setTimeout(
+						() =>
+							reject(
+								new Error(
+									`CLN notifications were not ready within ${patience} ms`
+								)
+							),
+						patience
+					);
+				})
+			]);
+			if (detached)
+				throw new Error('CLN notification stream closed during setup');
+		} catch (err) {
+			this.stream = null;
+			close();
+			throw err;
+		} finally {
+			clearTimeout(timer);
+			cancelWait = undefined;
 		}
 	}
 

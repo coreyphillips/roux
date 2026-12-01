@@ -282,7 +282,6 @@ export async function startProvider(
 		}
 	});
 	node.on('node:error', () => undefined);
-	node.on('error', () => undefined);
 	const logs: ILiveProvider['logs'] = [];
 	node.on(
 		'log',

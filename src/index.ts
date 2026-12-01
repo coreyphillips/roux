@@ -162,6 +162,7 @@ export type {
 	ISwapCreatedInvoice,
 	ISwapFunder,
 	ISwapFundingCandidate,
+	ISwapInvoiceSource,
 	ISwapInvoiceStatus,
 	ISwapLightningPayer,
 	ISwapPaymentStatus,
@@ -171,14 +172,7 @@ export type {
 	SubmarineSwapState,
 	SwapErrorCode
 } from './swaps/types';
-export {
-	FileSecretProvider,
-	SWAP_SECRET_ID_BYTES,
-	newSwapSecretId,
-	reverseSwapSecrets,
-	submarineRefundKey,
-	swapSecretsProblem
-} from './swaps/secrets';
+export { FileSecretProvider } from './swaps/secrets';
 export {
 	REVERSE_SWAP_STORAGE_KEY,
 	ReverseSwapStore,

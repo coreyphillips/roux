@@ -8,7 +8,7 @@
 
 import { expect } from 'chai';
 import { message, swaps } from 'beignet/lightning';
-import { MemoryStorage, SwapClient } from '../../src';
+import { BeignetClient, MemoryStorage, SwapClient } from '../../src';
 import { SUBMARINE_SWAP_STORAGE_KEY } from '../../src/swaps/store';
 import { ISubmarineSwapRecord, SwapError } from '../../src/swaps/types';
 import { FakeProvider, IFakeProviderKnobs } from '../swaps/fake-provider';
@@ -163,6 +163,75 @@ describe('SubmarineSwapClient.quote and create', function () {
 		expect(s.storage.loadWalletData('swaps:reverse')).to.equal(null);
 	});
 
+	it('accepts an invoice minted directly from the quote, within a host fee ceiling', async function () {
+		const s = scene();
+		const quote = await s.client.quote(s.provider.id, {
+			direction: 'submarine',
+			amountSat: AMOUNT
+		});
+		const invoice = s.payer.supplyInvoice(quote.invoiceAmountMsat);
+		const swap = await s.client.submarine.create(s.provider.id, {
+			amountSat: AMOUNT,
+			invoice,
+			maxTotalFeeSat: quote.totalFeeSat
+		});
+		expect(swap.record().totalFeeSat).to.equal(quote.totalFeeSat.toString());
+		expect(swap.record().invoiceAmountMsat).to.equal(
+			quote.invoiceAmountMsat.toString()
+		);
+		expect(s.payer.invoiceCalls).to.have.length(0);
+	});
+
+	it('creates and recovers a supplied invoice with only a lookup adapter', async function () {
+		const { client: link, provider: providerLink } = linkPair();
+		const provider = new FakeProvider(providerLink);
+		const invoices = new FakePayer();
+		const storage = new MemoryStorage();
+		const chain = new MockChain();
+		const open = (): BeignetClient =>
+			new BeignetClient({
+				link,
+				network: 'regtest',
+				storage,
+				swaps: {
+					chain,
+					invoiceSource: {
+						lookupInvoice: (hash): ReturnType<FakePayer['lookupInvoice']> =>
+							invoices.lookupInvoice(hash)
+					},
+					destination: (): Promise<Buffer> => invoices.newDestinationScript()
+				}
+			});
+		const client = open();
+		const q = await client.swaps.quote(provider.id, {
+			direction: 'submarine',
+			amountSat: AMOUNT
+		});
+		const invoice = invoices.supplyInvoice(q.invoiceAmountMsat);
+		const swap = await client.swaps.submarine.create(provider.id, {
+			invoice,
+			amountSat: AMOUNT
+		});
+		expect(swap.record().invoiceSource).to.equal('supplied');
+		expect(
+			(await open().swaps.submarine.resume()).needsFunding[0].swapIdHex
+		).to.equal(swap.swapIdHex);
+		expect(
+			(
+				await failure(
+					client.swaps.reverse.create(provider.id, { amountSat: AMOUNT })
+				)
+			).code
+		).to.equal('not_configured');
+		expect(
+			(
+				await failure(
+					client.swaps.submarine.create(provider.id, { amountSat: AMOUNT })
+				)
+			).message
+		).to.include('createInvoice');
+	});
+
 	it('accepts a caller-supplied invoice the node owns, and refuses one that does not fit', async function () {
 		const s = scene();
 		const good = s.payer.supplyInvoice((100_000n - FEE) * 1000n);
@@ -251,7 +320,6 @@ describe('SubmarineSwapClient.quote and create', function () {
 				{ refuse: swaps.SwapRefusalReason.EXPOSURE_EXCEEDED },
 				'provider_declined'
 			],
-			['refund too far', { refundDelta: 5000 }, 'refund_too_late'],
 			['wrong script', { wrongScript: true }, 'ack_mismatch'],
 			[
 				'claim key equals our refund key',
@@ -280,6 +348,15 @@ describe('SubmarineSwapClient.quote and create', function () {
 					code === 'provider_declined'
 			);
 		}
+		const far = scene({ refundDelta: 5000 });
+		expect(
+			(
+				await failure(
+					far.client.submarine.create(far.provider.id, { amountSat: AMOUNT })
+				)
+			).code
+		).to.equal('refund_too_late');
+		expect(far.payer.invoiceCalls).to.have.length(0);
 		// Refused too soon: the provider's window is under our minimum.
 		// The window fits our CLTV rule (1047 under 1074) but is under our minimum.
 		const soon = scene({ refundDelta: 80 }, { minRefundDeltaBlocks: 100 });

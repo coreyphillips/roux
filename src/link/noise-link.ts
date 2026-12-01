@@ -24,20 +24,26 @@ import {
 } from 'beignet/lightning';
 import { RouxLog, RouxNetwork, noopLog, toBeignetNetwork } from '../types';
 import { ICustomMessage, IPeerLink, deliverIsolated } from './types';
+import type { INodeUri } from '../uri';
 
 export interface INoisePeerLinkOptions {
 	network: RouxNetwork;
 	/** 32-byte secp256k1 private key. Omitted: a random ephemeral identity. */
 	privateKey?: Buffer;
 	/**
-	 * Socket factory for every dial: SOCKS5/Tor, or a WebSocket transport.
-	 * `connectUri` with a ws:// URI builds one from beignet's WebSocket client
-	 * automatically; this override wins when set.
+	 * Custom socket factory for TCP and WebSocket addresses, for example
+	 * over a SOCKS5 proxy. Iroh addresses use the Iroh endpoint.
 	 */
 	createSocket?: (
 		host: string,
 		port: number
 	) => Promise<transport.IDuplexTransport>;
+	/** Applied only to Iroh URIs. Discovery defaults off for private pairing links. */
+	iroh?: {
+		factory?: transport.IrohEndpointFactory;
+		relays?: string[];
+		discovery?: boolean;
+	};
 	/** TCP connect timeout (default 15 s). */
 	connectTimeoutMs?: number;
 	/** Noise handshake plus init exchange timeout (default 30 s). */
@@ -52,6 +58,7 @@ export class NoisePeerLink implements IPeerLink {
 	private readonly peers = new Map<string, transport.Peer>();
 	/** Dials in flight, so two concurrent connects share one handshake. */
 	private readonly dialing = new Map<string, Promise<void>>();
+	private irohEndpoint?: Promise<transport.IIrohEndpoint>;
 	private readonly listeners = new Set<(msg: ICustomMessage) => void>();
 	private readonly log: RouxLog;
 	private closed = false;
@@ -82,11 +89,55 @@ export class NoisePeerLink implements IPeerLink {
 			.map(([hex]) => hex);
 	}
 
+	async connectNode(node: INodeUri): Promise<void> {
+		const address = node.iroh;
+		if (address) {
+			await this.connectPeer(node.pubkeyHex, node.host, node.port, async () => {
+				const endpoint = await this.getIrohEndpoint();
+				if (this.closed) throw new Error('link is closed');
+				return endpoint.connect(
+					address,
+					this.options.connectTimeoutMs ?? 15_000
+				);
+			});
+		} else {
+			await this.connectPeer(
+				node.pubkeyHex,
+				node.host,
+				node.port,
+				node.webSocketUrl
+					? this.options.createSocket ??
+							webSocketSocketFactory(node.webSocketUrl)
+					: undefined
+			);
+		}
+	}
+
+	private getIrohEndpoint(): Promise<transport.IIrohEndpoint> {
+		if (!this.irohEndpoint) {
+			const options = this.options.iroh;
+			this.irohEndpoint = (async (): Promise<transport.IIrohEndpoint> => {
+				const factory =
+					options?.factory ??
+					(await import('beignet/lightning/iroh-node')).createNodeIrohEndpoint;
+				return factory({
+					secretKey: transport.deriveIrohSecretKey(this.privateKey),
+					discovery: options?.discovery ?? false,
+					relays: options?.relays
+				});
+			})().catch((error) => {
+				this.irohEndpoint = undefined;
+				throw error;
+			});
+		}
+		return this.irohEndpoint;
+	}
+
 	async connectPeer(
 		peerPubkeyHex: string,
 		host: string,
 		port: number,
-		createSocket?: (h: string, p: number) => Promise<transport.IDuplexTransport>
+		timeoutOrSocket?: number | INoisePeerLinkOptions['createSocket']
 	): Promise<void> {
 		if (this.closed) throw new Error('link is closed');
 		const hex = peerPubkeyHex.toLowerCase();
@@ -103,8 +154,14 @@ export class NoisePeerLink implements IPeerLink {
 			// what BOLT 1 says a peer that speaks only optional things sends.
 			localFeatures: features.FeatureFlags.empty(),
 			networks: [this.chainHash],
-			createSocket: createSocket ?? this.options.createSocket,
-			connectTimeout: this.options.connectTimeoutMs,
+			createSocket:
+				typeof timeoutOrSocket === 'function'
+					? timeoutOrSocket
+					: this.options.createSocket,
+			connectTimeout:
+				typeof timeoutOrSocket === 'number'
+					? timeoutOrSocket
+					: this.options.connectTimeoutMs,
 			handshakeTimeout: this.options.handshakeTimeoutMs
 		});
 		peer.on('message', (type: number, payload: Buffer) =>
@@ -118,12 +175,16 @@ export class NoisePeerLink implements IPeerLink {
 			this.log('peer_closed', { pubkey: hex });
 		});
 
+		this.peers.set(hex, peer);
 		const dial = (async (): Promise<void> => {
 			try {
 				await peer.connect();
-				// A concurrent dial cannot exist (the map above), so this slot is ours.
-				this.peers.set(hex, peer);
+				if (this.closed || this.peers.get(hex) !== peer)
+					throw new Error('peer disconnected during dial');
 				this.log('peer_connected', { pubkey: hex, host, port });
+			} catch (err) {
+				if (this.peers.get(hex) === peer) this.peers.delete(hex);
+				throw err;
 			} finally {
 				this.dialing.delete(hex);
 			}
@@ -161,13 +222,16 @@ export class NoisePeerLink implements IPeerLink {
 		peer?.disconnect();
 	}
 
-	close(): void {
+	async close(): Promise<void> {
 		this.closed = true;
 		for (const [hex, peer] of this.peers) {
 			this.peers.delete(hex);
 			peer.disconnect();
 		}
 		this.listeners.clear();
+		const endpoint = await this.irohEndpoint?.catch(() => undefined);
+		await endpoint?.close();
+		this.irohEndpoint = undefined;
 	}
 
 	// ─────────────── Internals ───────────────

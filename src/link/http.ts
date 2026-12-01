@@ -21,6 +21,7 @@ export interface IHttpEndpoint {
 	 */
 	rejectUnauthorized?: boolean;
 	headers?: Record<string, string>;
+	signal?: AbortSignal;
 	/** Request timeout for one-shot calls (default 30 s). */
 	timeoutMs?: number;
 }
@@ -48,6 +49,7 @@ function optionsFor(
 ): https.RequestOptions {
 	const opts: https.RequestOptions = {
 		hostname: ep.host,
+		signal: ep.signal,
 		port: ep.port,
 		path,
 		method,
@@ -82,6 +84,7 @@ export function requestJson<T>(
 			optionsFor(ep, method, path, headers),
 			(res) => {
 				const chunks: Buffer[] = [];
+				res.on('error', reject);
 				res.on('data', (c: Buffer) => chunks.push(c));
 				res.on('end', () => {
 					const text = Buffer.concat(chunks).toString('utf8');
@@ -154,6 +157,7 @@ export function streamLines(
 		req = transportFor(ep).request(
 			optionsFor(ep, method, path, headers),
 			(res) => {
+				res.on('error', reject);
 				const status = res.statusCode ?? 0;
 				if (status < 200 || status >= 300) {
 					const chunks: Buffer[] = [];
@@ -184,7 +188,6 @@ export function streamLines(
 					if (pending.trim()) onLine(pending.trim());
 					resolve();
 				});
-				res.on('error', reject);
 			}
 		);
 		req.on('error', (err) => {

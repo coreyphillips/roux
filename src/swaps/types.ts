@@ -36,7 +36,7 @@ export interface ISwapPaymentStatus {
 	failureReason?: string;
 }
 
-export interface ISwapLightningPayer {
+export interface ISwapLightningPayer extends Partial<ISwapInvoiceSource> {
 	/**
 	 * Fire the payment. Resolves on a TERMINAL report from the node, which
 	 * for a hold invoice means when the swap resolves; never awaited on the
@@ -48,14 +48,18 @@ export interface ISwapLightningPayer {
 	): Promise<ISwapPaymentStatus>;
 	/** Point-in-time status by payment hash. */
 	trackPayment(paymentHash: Buffer): Promise<ISwapPaymentStatus>;
-	/** A fresh native-segwit output script of the paying node's wallet. */
+}
+
+/** Invoice operations used by submarine swaps on a receiving Lightning node. */
+export interface ISwapInvoiceSource {
+	/** A fresh native-segwit output script for a claim or refund. */
 	newDestinationScript?(): Promise<Buffer>;
 	/** Submarine swaps: mint an invoice this node will settle. */
 	createInvoice?(
 		params: ISwapCreateInvoiceParams
 	): Promise<ISwapCreatedInvoice>;
 	/** Submarine swaps: the invoice's state, HTLCs in flight included. */
-	lookupInvoice?(paymentHash: Buffer): Promise<ISwapInvoiceStatus>;
+	lookupInvoice(paymentHash: Buffer): Promise<ISwapInvoiceStatus>;
 }
 
 export interface ISwapCreateInvoiceParams {
@@ -101,20 +105,17 @@ export interface ISwapFunder {
 }
 
 /**
- * The host's wallet, asked for one swap's secrets instead of roux writing
- * them down. Given one, a record holds only the swap's public material and
- * a non-secret id, and the claim key, preimage or refund key are derived
- * again whenever a claim or a refund has to be signed. HKDF from a
- * wallet-held seed is the natural implementation; `FileSecretProvider` is
- * the one roux ships.
+ * Derive a reverse swap's claim key and preimage or a submarine swap's
+ * refund key from a wallet seed. The ledger stores a reference for recovery.
+ * Payment receipts and published claims can still reveal a preimage.
+ * Roux includes a file-backed implementation, `FileSecretProvider`.
  *
  * Every method takes the record's `secrets.idHex`, the 16 random bytes roux
  * chose for the swap before any wire traffic (the provider names the swap
  * only in its ack, too late for the preimage the payment hash comes from).
- * A derivation must therefore depend on nothing but the seed and that id,
- * and must answer the same bytes for the life of the swap. Roux checks what
- * comes back against the record's payment hash and public keys, so a wrong
- * seed is an error rather than a transaction that pays nobody.
+ * Each method must return the same bytes for the same seed and id across
+ * restarts. Roux checks the derived values against the stored payment hash
+ * and public keys before using them.
  */
 export interface ISwapSecretProvider {
 	/** Named on every record this provider derives for; `resume()` matches it. */
@@ -253,44 +254,61 @@ export function resolvePolicy(
 	overrides: Partial<ISwapClientPolicy> = {}
 ): ISwapClientPolicy {
 	const policy = { ...SWAP_DEFAULT_POLICY, ...overrides };
-	if (
-		!Number.isInteger(policy.minFundingConfirmations) ||
-		policy.minFundingConfirmations < 1
-	) {
+	const minimums = {
+		minRefundDeltaBlocks: 1,
+		maxRefundDeltaBlocks: 1,
+		claimSafetyBlocks: 0,
+		minFundingConfirmations: 1,
+		bumpAfterBlocks: 0,
+		maxLightningFeePpm: 0,
+		paymentTimeoutSeconds: 1,
+		statusPollMs: 0,
+		chainPollMs: 1,
+		replyTimeoutMs: 1,
+		invoiceFinalCltvBlocks: 18,
+		routeBudgetBlocks: 0,
+		invoiceExpirySeconds: 1,
+		refundConfirmations: 1,
+		maxProviderFundingConfirmations: 1
+	};
+	for (const key of Object.keys(minimums) as Array<keyof typeof minimums>) {
+		if (!Number.isSafeInteger(policy[key]) || policy[key] < minimums[key]) {
+			const reason =
+				key === 'minFundingConfirmations'
+					? ' because a claim reveals the preimage'
+					: '';
+			throw new SwapError(
+				`${key} must be an integer of at least ${minimums[key]}${reason}`,
+				'policy'
+			);
+		}
+	}
+	if (policy.maxRefundDeltaBlocks < policy.minRefundDeltaBlocks) {
 		throw new SwapError(
-			'minFundingConfirmations must be at least 1: a claim reveals the preimage',
+			'maxRefundDeltaBlocks must be at least minRefundDeltaBlocks',
 			'policy'
 		);
 	}
-	if (
-		policy.minRefundDeltaBlocks < 1 ||
-		policy.maxRefundDeltaBlocks < policy.minRefundDeltaBlocks
-	) {
+	if (policy.replyTimeoutMs > 0x7fffffff || policy.chainPollMs > 0x7fffffff) {
 		throw new SwapError(
-			'refund delta bounds must satisfy 1 <= min <= max',
+			'replyTimeoutMs and chainPollMs must fit a Node.js timer',
 			'policy'
 		);
 	}
-	if (
-		!Number.isInteger(policy.invoiceFinalCltvBlocks) ||
-		policy.invoiceFinalCltvBlocks < 18
-	) {
-		throw new SwapError('invoiceFinalCltvBlocks must be at least 18', 'policy');
+	for (const key of ['defaultFeeRateSatPerVb', 'bumpFactor'] as const) {
+		if (!Number.isFinite(policy[key]) || policy[key] <= 0) {
+			throw new SwapError(`${key} must be a finite positive number`, 'policy');
+		}
 	}
-	if (
-		!Number.isInteger(policy.routeBudgetBlocks) ||
-		policy.routeBudgetBlocks < 0
-	) {
-		throw new SwapError(
-			'routeBudgetBlocks must be a non-negative integer',
-			'policy'
-		);
-	}
-	if (
-		!Number.isInteger(policy.refundConfirmations) ||
-		policy.refundConfirmations < 1
-	) {
-		throw new SwapError('refundConfirmations must be at least 1', 'policy');
+	for (const key of [
+		'maxClaimFeeSat',
+		'minLightningFeeSat',
+		'maxRefundFeeSat',
+		'submarineFeeSlackSat'
+	] as const) {
+		if (typeof policy[key] !== 'bigint' || policy[key] < 0n) {
+			throw new SwapError(`${key} must be a non-negative bigint`, 'policy');
+		}
 	}
 	return policy;
 }
@@ -313,9 +331,8 @@ export function isTerminalReverseSwapState(state: ReverseSwapState): boolean {
 export interface IReverseSwapClaimAttempt {
 	txidHex: string;
 	/**
-	 * The signed transaction. A claim's witness carries the preimage, so it
-	 * is written only once a broadcast has published it; a refund's witness
-	 * holds no secret and is written when it is built.
+	 * A signed claim contains the preimage. Seed-backed swaps can rebuild an
+	 * unpublished attempt from its recorded fee and derivation reference.
 	 */
 	rawHex?: string;
 	feeSat: string;
@@ -326,10 +343,9 @@ export interface IReverseSwapClaimAttempt {
 }
 
 /**
- * One swap as this device knows it. A claim after a crash needs the claim
- * key and the preimage and nothing else, so the record holds them, unless
- * `secrets` names the host provider that derives them instead. Bigints are
- * decimal strings and buffers hex, so the record is plain JSON.
+ * Persisted reverse swap contract and progress. The record holds the claim
+ * key and preimage or references the provider that derives them. Bigints
+ * are decimal strings and buffers are hex so the record is plain JSON.
  */
 export interface IReverseSwapRecord {
 	version: 1;
@@ -352,6 +368,8 @@ export interface IReverseSwapRecord {
 	onchainAmountSat: string;
 	invoiceAmountMsat: string;
 	totalFeeSat: string;
+	/** The part of totalFeeSat that pays the provider's funding (absent on older records). */
+	minerFeeSat?: string;
 	bolt11: string;
 	invoiceExpiresAt: number;
 	providerFundingConfirmations: number;
@@ -362,6 +380,8 @@ export interface IReverseSwapRecord {
 		status: ISwapPaymentStatus['status'];
 		preimageHex?: string;
 		failureReason?: string;
+		/** Paid by someone else: the payer is never asked, the chain decides. */
+		external?: boolean;
 	};
 	funding?: {
 		txidHex: string;
@@ -453,14 +473,15 @@ export function isTerminalSubmarineSwapState(
 	return state === 'SETTLED' || state === 'REFUNDED' || state === 'CANCELLED';
 }
 
-/** A refund attempt has the same shape as a claim attempt. */
-export type ISubmarineSwapRefundAttempt = IReverseSwapClaimAttempt;
+/** Signed refund bytes are durable before broadcast and contain no preimage. */
+export interface ISubmarineSwapRefundAttempt extends IReverseSwapClaimAttempt {
+	rawHex: string;
+}
 
 /**
- * One submarine swap as this device knows it. A refund after a crash needs
- * the refund private key, so the record holds it unless `secrets` names the
- * host provider that derives it instead. No preimage either way: the
- * invoice is the node's, and the provider learns the preimage by paying it.
+ * Persisted submarine swap contract and progress. The record holds the
+ * refund key or references the provider that derives it. A settled invoice
+ * receipt can include the preimage from the Lightning node.
  */
 export interface ISubmarineSwapRecord {
 	version: 1;

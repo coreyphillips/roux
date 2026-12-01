@@ -33,7 +33,7 @@ export interface ISwapPaymentStatus {
 	failureReason?: string;
 }
 
-export interface ISwapLightningPayer {
+export interface ISwapLightningPayer extends Partial<ISwapInvoiceSource> {
 	/**
 	 * Fire the payment. Resolves on a TERMINAL report from the node, which
 	 * for a hold invoice means when the swap resolves; never awaited on the
@@ -45,14 +45,18 @@ export interface ISwapLightningPayer {
 	): Promise<ISwapPaymentStatus>;
 	/** Point-in-time status by payment hash. */
 	trackPayment(paymentHash: Buffer): Promise<ISwapPaymentStatus>;
-	/** A fresh native-segwit output script of the paying node's wallet. */
+}
+
+/** Invoice operations used by submarine swaps on a receiving Lightning node. */
+export interface ISwapInvoiceSource {
+	/** A fresh native-segwit output script for a claim or refund. */
 	newDestinationScript?(): Promise<Buffer>;
 	/** Submarine swaps: mint an invoice this node will settle. */
 	createInvoice?(
 		params: ISwapCreateInvoiceParams
 	): Promise<ISwapCreatedInvoice>;
 	/** Submarine swaps: the invoice's state, HTLCs in flight included. */
-	lookupInvoice?(paymentHash: Buffer): Promise<ISwapInvoiceStatus>;
+	lookupInvoice(paymentHash: Buffer): Promise<ISwapInvoiceStatus>;
 }
 
 export interface ISwapCreateInvoiceParams {
@@ -215,44 +219,61 @@ export function resolvePolicy(
 	overrides: Partial<ISwapClientPolicy> = {}
 ): ISwapClientPolicy {
 	const policy = { ...SWAP_DEFAULT_POLICY, ...overrides };
-	if (
-		!Number.isInteger(policy.minFundingConfirmations) ||
-		policy.minFundingConfirmations < 1
-	) {
+	const minimums = {
+		minRefundDeltaBlocks: 1,
+		maxRefundDeltaBlocks: 1,
+		claimSafetyBlocks: 0,
+		minFundingConfirmations: 1,
+		bumpAfterBlocks: 0,
+		maxLightningFeePpm: 0,
+		paymentTimeoutSeconds: 1,
+		statusPollMs: 0,
+		chainPollMs: 1,
+		replyTimeoutMs: 1,
+		invoiceFinalCltvBlocks: 18,
+		routeBudgetBlocks: 0,
+		invoiceExpirySeconds: 1,
+		refundConfirmations: 1,
+		maxProviderFundingConfirmations: 1
+	};
+	for (const key of Object.keys(minimums) as Array<keyof typeof minimums>) {
+		if (!Number.isSafeInteger(policy[key]) || policy[key] < minimums[key]) {
+			const reason =
+				key === 'minFundingConfirmations'
+					? ' because a claim reveals the preimage'
+					: '';
+			throw new SwapError(
+				`${key} must be an integer of at least ${minimums[key]}${reason}`,
+				'policy'
+			);
+		}
+	}
+	if (policy.maxRefundDeltaBlocks < policy.minRefundDeltaBlocks) {
 		throw new SwapError(
-			'minFundingConfirmations must be at least 1: a claim reveals the preimage',
+			'maxRefundDeltaBlocks must be at least minRefundDeltaBlocks',
 			'policy'
 		);
 	}
-	if (
-		policy.minRefundDeltaBlocks < 1 ||
-		policy.maxRefundDeltaBlocks < policy.minRefundDeltaBlocks
-	) {
+	if (policy.replyTimeoutMs > 0x7fffffff || policy.chainPollMs > 0x7fffffff) {
 		throw new SwapError(
-			'refund delta bounds must satisfy 1 <= min <= max',
+			'replyTimeoutMs and chainPollMs must fit a Node.js timer',
 			'policy'
 		);
 	}
-	if (
-		!Number.isInteger(policy.invoiceFinalCltvBlocks) ||
-		policy.invoiceFinalCltvBlocks < 18
-	) {
-		throw new SwapError('invoiceFinalCltvBlocks must be at least 18', 'policy');
+	for (const key of ['defaultFeeRateSatPerVb', 'bumpFactor'] as const) {
+		if (!Number.isFinite(policy[key]) || policy[key] <= 0) {
+			throw new SwapError(`${key} must be a finite positive number`, 'policy');
+		}
 	}
-	if (
-		!Number.isInteger(policy.routeBudgetBlocks) ||
-		policy.routeBudgetBlocks < 0
-	) {
-		throw new SwapError(
-			'routeBudgetBlocks must be a non-negative integer',
-			'policy'
-		);
-	}
-	if (
-		!Number.isInteger(policy.refundConfirmations) ||
-		policy.refundConfirmations < 1
-	) {
-		throw new SwapError('refundConfirmations must be at least 1', 'policy');
+	for (const key of [
+		'maxClaimFeeSat',
+		'minLightningFeeSat',
+		'maxRefundFeeSat',
+		'submarineFeeSlackSat'
+	] as const) {
+		if (typeof policy[key] !== 'bigint' || policy[key] < 0n) {
+			throw new SwapError(`${key} must be a non-negative bigint`, 'policy');
+		}
 	}
 	return policy;
 }

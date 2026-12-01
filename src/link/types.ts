@@ -22,11 +22,14 @@
  */
 
 import type { directFunding } from 'beignet/lightning';
+import type { INodeUri } from '../uri';
 
 /** One decoded beignet custom message, as the node's own event carries it. */
 export type ICustomMessage = directFunding.IDfCustomMessage;
 
 export interface IPeerLink extends directFunding.IDfPeerMessaging {
+	/** Dial a parsed address, including its transport and relay hints. */
+	connectNode?(node: INodeUri): Promise<void>;
 	/**
 	 * Bring the link up: learn our own node id, subscribe to inbound custom
 	 * messages. Idempotent. `nodeIdHex()` is only meaningful afterwards on
@@ -45,9 +48,9 @@ export interface IPeerLink extends directFunding.IDfPeerMessaging {
  * skips the ones after it; beignet's lanes are written to survive that, and
  * isolating here is strictly safer.
  */
-export function deliverIsolated(
-	listeners: Iterable<(msg: ICustomMessage) => void>,
-	msg: ICustomMessage,
+export function deliverIsolated<T = ICustomMessage>(
+	listeners: Iterable<(msg: T) => void>,
+	msg: T,
 	onError: (err: unknown) => void
 ): void {
 	for (const listener of [...listeners]) {

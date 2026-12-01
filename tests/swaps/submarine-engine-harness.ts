@@ -364,7 +364,7 @@ export async function wireScene(label: string): Promise<IWireScene> {
 		'swap:claim-broadcast',
 		'swap:claim-confirmed',
 		'swap:payment-failed'
-	]) {
+	] as const) {
 		engine.on(evt, () => events.push(evt));
 	}
 	await engine.start();

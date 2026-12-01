@@ -408,7 +408,7 @@ export class BoltzService {
 				`not connected to the beignet provider ${this.options.provider}`
 			);
 		}
-		const nodePubkey = this.options.client.nodeIdHex();
+		const nodePubkey = await this.options.client.lightningNodeIdHex();
 		return {
 			version: this.options.version ?? 'roux-boltzd',
 			node: this.options.node ?? 'roux',

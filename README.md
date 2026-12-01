@@ -1,6 +1,6 @@
 # roux
 
-**A TypeScript client library for beignet's liquidity services.** Supported wallets and Lightning applications can request JIT inbound liquidity, pay a beignet direct-funding request, or swap Lightning funds for on-chain bitcoin. Beignet supplies the liquidity and runs the provider; roux negotiates the request and coordinates your node, wallet and chain backend. The beignet node must enable the requested service and accept the request under its policy.
+**A TypeScript client library for beignet's liquidity services.** Supported wallets and Lightning applications can request JIT inbound liquidity, pay a beignet direct-funding request, or swap between Lightning and on-chain bitcoin in either direction. Beignet supplies the liquidity and runs the provider; roux negotiates the request and coordinates your node, wallet and chain backend. The beignet node must enable the requested service and accept the request under its policy.
 
 roux uses beignet's codecs and payer engine over custom peer message type 44069. LND and CLN have supplied node links and wallet adapters. An application built directly on rust-lightning can integrate the reference custom-message handler and an application-provided HTTP bridge. Other implementations need suitable messaging and signing adapters.
 
@@ -10,6 +10,73 @@ Both swap directions are implemented here, with supplied LND and CLN adapters an
 supported wallet / node -> roux -> enabled beignet liquidity service
 ```
 
+## Install
+
+Use Node 22.23.4+, 24.22.1+, or 26.12.1+ within the ranges in `package.json`. Install this repository into your Node.js application. The unscoped npm registry name `roux` belongs to a different project.
+
+```bash
+npm install github:coreyphillips/roux
+```
+
+For a local build, run `npm ci && npm pack` in this checkout, then `npm install /path/to/roux-0.1.0.tgz` in your application. Both installs expose the package as `roux`. TypeScript applications using Beignet 0.46.2 may need `skipLibCheck: true` for its published Electrum declarations.
+
+## Integrate a swap
+
+Start with an enabled Beignet provider and a Lightning node on the same Bitcoin network. For Lightning to on-chain, the paying node needs a route to the provider. For on-chain to Lightning, the provider needs a route to the receiving node. The Beignet daemon enables reverse swaps with `BEIGNET_SWAPS=true` and submarine swaps with both `BEIGNET_SWAPS=true` and `BEIGNET_SWAP_SUBMARINE=true`.
+
+This example runs one reverse swap on regtest. It uses LND for Lightning, Bitcoin Core for chain verification and a file that the application retains across restarts.
+
+```typescript
+import { readFileSync } from 'node:fs';
+import { BitcoinCoreChain, FileStorage } from 'roux';
+import { createLndClient } from 'roux/lnd';
+
+const client = createLndClient({
+  network: 'regtest',
+  host: '127.0.0.1',
+  macaroonHex: process.env.LND_MACAROON!,
+  ca: readFileSync(process.env.LND_CA!),
+  storage: new FileStorage('./regtest-lnd-swaps.json'),
+  chain: new BitcoinCoreChain({
+    host: '127.0.0.1', port: 18443,
+    user: process.env.BITCOIN_RPC_USER!, pass: process.env.BITCOIN_RPC_PASS!
+  })
+});
+
+try {
+  const { pubkeyHex } = await client.connect(process.env.BEIGNET_PROVIDER!);
+  const terms = { amountSat: 100_000n, maxTotalFeeSat: 2_000n };
+  const quote = await client.swaps.quote(pubkeyHex, { direction: 'reverse', ...terms });
+  if (!quote.accepted || !quote.withinPolicy) throw new Error(quote.reason ?? 'Quote outside policy');
+  const swap = await client.swaps.reverse.create(pubkeyHex, terms);
+  console.log('Created swap', swap.swapIdHex);
+  const result = await swap.run();
+  console.log(result.state, result.claim?.confirmedTxidHex);
+} finally {
+  await client.close();
+}
+```
+
+For **on-chain to Lightning**, quote with `direction: 'submarine'`, call `client.swaps.submarine.create(pubkeyHex, terms)` and then `await swap.run()`. Here `amountSat` is the amount locked in the contract. For a reverse swap it is the contract output before the claim transaction fee. The fee ceiling bounds the provider fee. The Lightning routing limit and claim or refund miner fee limits are separate policy settings. `create()` persists the contract before `run()` pays or funds it. Inspect the final state to distinguish a claim or settlement from a refund or failure.
+
+For **Core Lightning**, use `createClnClient` from `roux/cln`, pass the clnrest host, port and rune, and install `ws` for the notification stream. For a **custom wallet or node**, compose `new BeignetClient({ link, network, storage, swaps: { chain, payer, funder } })`. A receive-only integration can pass `invoiceSource` with `lookupInvoice` and optionally `createInvoice`. Supply a native SegWit refund destination if the source cannot issue addresses. An external wallet can fund the contract manually with the exact recorded amount and call `attachFunding(txid, vout)` followed by `run({ fund: false })`.
+
+On **restart**, reconnect using the same peer identity, storage and network, then call `client.swaps.reverse.resume({ run: true })` and `client.swaps.submarine.resume({ run: true })`. Inspect each report's `errors`, `needsPayment`, `needsFunding` or `fundingUnknown` as applicable. Check the funding wallet for an existing transaction before authorizing another send. Keep one process responsible for each swap ledger and protect its keys and preimages as wallet secrets. Subscribe with `onChange(({ swapIdHex, to }) => ...)` on either direction for UI updates.
+
+### Pair with Beignet Umbrel over Iroh
+
+A standalone `NoisePeerLink` accepts the same pairing URI that Chicory reads from Umbrel's Iroh QR code, `<lightning-pubkey>@iroh:<endpoint-id>?relay=<encoded-relay-url>`. BOLT 8 authenticates the Lightning key over the Iroh stream. Public discovery defaults off, so keep the relay hint from the pairing URI. Direct paths can expose the client's IP to the peer, and the relay operator sees connecting IPs.
+
+```typescript
+import { NoisePeerLink, createLndClient } from 'roux';
+
+const link = new NoisePeerLink({ network: 'regtest', privateKey: peerKey });
+const client = createLndClient({ ...lndOptions, link, storage, chain });
+const provider = await client.connect(umbrelPairingUri);
+```
+
+Use a dedicated 32-byte `peerKey` stored in your application's keystore and reuse it after restart so the provider recognizes the swap owner. The LND and CLN factories accept the same link override. This selects the authenticated peer for every service on that client. For JIT into your node, use the factory's default node link. Iroh carries the swap messages. The Lightning payment still travels over channels. Roux loads Beignet's optional `@number0/iroh` Node binding on the first Iroh dial. A host with its own Iroh implementation can pass `iroh: { factory }` to `NoisePeerLink`. The four runnable swap examples support TCP and Iroh. [Example setup and commands](example/README.md)
+
 ## What it does
 
 | Protocol                                    | You are                                        | The beignet node is                             | What happens                                                                                                                                                                                                                                                                                                       |
@@ -17,7 +84,7 @@ supported wallet / node -> roux -> enabled beignet liquidity service
 | **JIT inbound liquidity** (`client.jit`)    | a wallet with no inbound                       | an LSP with `jitReceive` on                     | You register a receive intent, get an intercept short channel id for your invoice's route hint. When the payment arrives the LSP holds it, opens a zero-conf channel to you (or splices your existing one), then forwards.                                                                                         |
 | **Direct funding** (`client.directFunding`) | anyone holding an on-chain coin                | a wallet that minted a BIP 21 request (`bgnq=`) | Your coin becomes an input of the receiver's channel funding transaction. One on-chain payment delivers both the money and the channel. You sign only after verifying the receiver's node-key attestation over the funding output, your change, and your fee ceiling.                                              |
 | **Reverse swap** (`client.swaps.reverse`)   | a node with Lightning balance to move on chain | a provider with `BEIGNET_SWAPS` on              | Your node pays a hold invoice. The provider funds a P2WSH contract claimable with your key and preimage. Roux verifies funding, waits for the required confirmations and claims to your chosen on-chain address before its safety deadline. The claim reveals the preimage that settles your Lightning payment. |
-| **Submarine swap** (`client.swaps.submarine`) | a node with on-chain coins that wants Lightning balance | a provider with `BEIGNET_SWAP_SUBMARINE` on | Your node mints an invoice. Roux verifies the contract the provider offers (built from your refund key and the provider's claim key) and funds it from your wallet. The provider pays your invoice under an absolute HTLC expiry ceiling and claims the coins with the preimage. Unpaid past the refund height, roux refunds you, never while your node still holds the provider's HTLC. |
+| **Submarine swap** (`client.swaps.submarine`) | a node with on-chain coins that wants Lightning balance | a provider with both swap flags on | Your node mints an invoice. Roux verifies the contract the provider offers (built from your refund key and the provider's claim key) and funds it from your wallet. The provider pays your invoice under an absolute HTLC expiry ceiling and claims the coins with the preimage. Unpaid past the refund height, roux refunds you, never while your node still holds the provider's HTLC. |
 
 All four use beignet's custom peer protocols. Roux reuses beignet's codecs and messages; the provider must support the requested protocol. This is not a Boltz API client, but `roux-boltzd` serves boltz-client's gRPC API over these swaps, so a `boltzd` operator can switch without changing their tooling (see [Switching from boltz-client](#switching-from-boltz-client)).
 
@@ -47,9 +114,9 @@ The claim path remains valid after the refund height; that height enables the pr
 
 ### Submarine swaps: what roux verifies, funds and refunds
 
-Provide three seams: the same `ISwapLightningPayer`, which for this direction also mints and looks up invoices (`LndPayer` over `POST /v1/invoices` and `GET /v1/invoice/{hash}`, `ClnPayer` over `invoice`, `listinvoices` and `listpeerchannels`; the last one sees an HTLC parked on an unpaid invoice and needs CLN 23.02 or later), an `ISwapFunder` that sends the coins (`LndFunder` over `sendcoins` with the swap's label, `ClnFunder` over `withdraw`; omit it and fund the address yourself, then `attachFunding(txid)`), and the same `ISwapChain`. LND needs `invoices:read`, `invoices:write` and `onchain:write` on top of the reverse permissions; the CLN rune needs `invoice`, `listinvoices`, `listpeerchannels` and `withdraw`.
+Provide an `ISwapInvoiceSource` or a payer that also mints and looks up invoices (`LndPayer` over `POST /v1/invoices` and `GET /v1/invoice/{hash}`, `ClnPayer` over `invoice`, `listinvoices` and `listpeerchannels`; the last one sees an HTLC parked on an unpaid invoice and needs CLN 23.02 or later), an `ISwapFunder` that sends the coins (`LndFunder` over `sendcoins` with the swap's label, `ClnFunder` over `withdraw`; omit it and fund the address yourself, then `attachFunding(txid)`), and the same `ISwapChain`. LND needs `invoices:read`, `invoices:write` and `onchain:write` on top of the reverse permissions; the CLN rune needs `invoice`, `listinvoices`, `listpeerchannels` and `withdraw`.
 
-`create()` quotes, mints the invoice for the amount minus the quoted fee plus a small slack (or checks a supplied bolt11 your node reports as open, for exactly that amount), refuses before anything is minted or sent when the invoice's final CLTV plus the route budget could hold an HTLC past `refundHeight - claimSafetyBlocks`, sends the create, and verifies the ack: the contract rebuilt from your refund key and the provider's claim key must match its script and address, the amounts and fee arithmetic must agree with your invoice, the refund window and the provider's funding depth must be within policy. Only then is a CREATED record persisted, with the refund key. Treat that storage as a wallet file. Nothing is funded by `create()`.
+`create()` quotes the provider and verifies the invoice, contract, funding depth and refund window. A minted invoice receives the on-chain amount minus the quoted fee and `submarineFeeSlackSat` (100 sat by default). A supplied invoice must be open on your node and may use the quoted invoice amount or reduce it by up to that slack in whole satoshis. Both paths honor `maxTotalFeeSat`. The client persists the verified terms and refund key before funding.
 
 `fund()` persists the funding attempt before the wallet is asked, so a crash between the two leaves a record that says "a funding may exist"; a second call is refused until the operator checks the wallet (`fund({ force: true })` or `attachFunding`). Every funding candidate (the attempt's txid, the wallet's own record of it, a script scan, the provider's hint) is verified on chain for script, value and unspent-ness before it counts. FUNDED means the provider's required depth.
 
@@ -97,19 +164,9 @@ Anything that can send and receive one custom message type can implement a link:
 
 **Can an LDK wallet be the receiver, the way beignet-umbrel is?** No receiver integration is supplied. Beignet's `DirectFundingReceiver` engine uses an injected `IDfReceiverDeps` surface: mint and store requests, look coins up on chain, open a channel with a third party's input, return the negotiated transaction for signing, supply the payer's witness and attest the funding output with the node key. The inspected rust-lightning 0.2.5 public channel-open API does not supply that contributed-input workflow; its `FundingTransactionReadyForSigning` event alone does not establish support for it. Implementing an LDK receiver requires investigating and extending the channel integration, plus durable recovery and funding validation.
 
-## Install
-
-```bash
-npm install roux      # once published; from a clone: npm install ../roux
-```
-
-roux depends on `beignet` 0.15.0 or later from npm; that package carries everything the library itself uses. Node 18+.
-
-The test suites are a different matter: the wire and live tests drive beignet's real engines from its source tree, which the npm package does not ship. To run them, clone [beignet](https://github.com/coreyphillips/beignet) next to this checkout (at `../synonym/beignet`, or adjust the `link:beignet` script), run `npm run build` there, then `npm run link:beignet` here so `node_modules/beignet` points at the checkout.
-
 ## Quick start
 
-See [the example setup guide](example/README.md) for runnable commands, credentials, wallet inputs and the LDK integration work. The examples are:
+See [the example setup guide](example/README.md) for runnable commands, credentials, wallet inputs and the LDK integration work. The examples include the following workflows.
 
 | Example                                            | Node                 | Scenario                                                                                                                            |
 | -------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -191,7 +248,7 @@ const client = new BeignetClient({
 	network: 'mainnet',
 	link: new NoisePeerLink({ network: 'mainnet' }), // ephemeral identity
 	wallet,
-	storage: new FileStorage('~/.roux/payments.json')
+	storage: new FileStorage('./payments.json')
 });
 
 const bip21 = 'bitcoin:bc1q...?amount=0.001&bgnq=...'; // what the beignet wallet showed
@@ -247,6 +304,8 @@ An LSP running beignet older than PR #734 declines a hop-mode intent when it cha
    For CLN, set `[Roux.CLN]` with `host`, `port` (clnrest, default 3010) and `rune` or `runeFile`. `[Roux.Policy]` overrides any `SWAP_DEFAULT_POLICY` value. `src/boltz/config.ts` lists every key.
 3. Run `roux-boltzd`. Flags use `boltzd`'s names (`--datadir`, `--network`, `--rpc.port`, `--rpc.no-tls`, ...), and `--roux.provider` sets the provider. Unresolved swaps from the swap store (`<datadir>/roux-swaps.json`, a wallet file) resume on start.
 
+For an Iroh provider, set `[Roux] provider` to the full pairing URI from Beignet Umbrel, including its relay if supplied. The daemon uses a dedicated peer identity and talks to LND or CLN for payments and funding. `GetInfo` reports the Lightning node's public key. On first start it creates the peer key in the swap store. You can import an existing standalone identity using `[Roux] peerKeyFile` or `--roux.peer-key-file`, pointing to a file containing its 32-byte private key in hex. Back up the swap store and use a single daemon per store so restarts retain the identity the provider recognizes. On the provider, enable `BEIGNET_SWAPS=true` and also `BEIGNET_SWAP_SUBMARINE=true` to accept submarine swaps.
+
 Served: `GetInfo`, `GetPairs`, `GetPairInfo`, `GetSwapQuote`, `GetServiceInfo`, `CreateSwap`, `CreateReverseSwap`, `GetSwapInfo`, `GetSwapInfoStream`, `ListSwaps`, `GetStats`, `RefundSwap` and `Stop`. Every other RPC (wallets, chain swaps, Liquid, tenants, `BakeMacaroon`, the swap mnemonic, autoswap) answers `UNIMPLEMENTED` with the reason. What differs from `boltzd`, each enforced with a clear status:
 
 - **A submarine swap pays an invoice of your own node.** It is either minted for the amount or supplied as a bolt11 the node reports open. Roux refuses to refund while the node holds the provider's HTLC, and only your own node can report that. Third-party invoices, LNURL, Lightning addresses, BOLT 12 and any-amount swaps are refused.
@@ -280,7 +339,7 @@ BeignetClient({ link, network, wallet?, storage?, allowEphemeralStorage?, jit?, 
   .jit.authorize(lsp, { maxAmountSat, expectedTotalSat?, paymentHash?, expirySeconds?, acceptsSkimmedFee?, maxFlatFeeSat?, maxFeePpm? })
   .directFunding.inspect(requestOrBip21)  .quote(...)  .pay(requestOrBip21, { amountSat?, maxTotalFeeSat? })
   .directFunding.payments()  .reconcile()  .start()  .stop()
-  .swaps.quote(provider, { direction: 'reverse' | 'submarine', amountSat? })
+  .swaps.quote(provider, { direction: 'reverse' | 'submarine', amountSat?, maxTotalFeeSat? })
   .swaps.reverse.create(provider, { amountSat, maxTotalFeeSat?, claimKey?, preimage?, destinationScript? }) -> ReverseSwap
   .swaps.reverse.run(provider, params)  .list()  .get(swapId)  .resume({ pay?, run? })  .onChange(cb)  .stop()
   ReverseSwap: .record()  .status()  .pay()  .tick()  .run()  .claim()  .bumpClaim()  .stop() (awaitable)
@@ -291,9 +350,9 @@ BeignetClient({ link, network, wallet?, storage?, allowEphemeralStorage?, jit?, 
 Swap seams: LndPayer({ host, port, macaroonHex, network })     ClnPayer({ host, port, rune, network })
             LndFunder({ host, port, macaroonHex, network })    ClnFunder({ host, port, rune, network })
             BitcoinCoreChain({ host, port, user, pass, wallet? })  ElectrumChain(beignet IChainBackend)
-            swaps: { payer, funder?, chain, policy?, destination? }; policy defaults in SWAP_DEFAULT_POLICY
+            swaps: { payer?, invoiceSource?, funder?, chain, policy?, destination? }; policy defaults in SWAP_DEFAULT_POLICY
 
-Links:      NoisePeerLink({ network, privateKey?, createSocket? })
+Links:      NoisePeerLink({ network, privateKey?, createSocket?, iroh? })
             LndPeerLink({ host, port, macaroonHex, ca? | rejectUnauthorized? })
             ClnPeerLink({ host, port, rune, notifications? })
             BridgePeerLink({ host, port, token? })      rust-lightning apps, see example/ldk-bridge/
@@ -315,7 +374,7 @@ npm run test:unit # local fake-node and wallet tests
 npm test          # all suites; live fixtures skip when their node is unavailable
 ```
 
-Every suite, the unit tests included, imports beignet's source and test helpers through `node_modules/beignet`, so link a built beignet checkout at 0.15.0 or later first (see Install). The npm package alone runs the library, not the tests.
+Some tests use Beignet source fixtures. For the full suite, build a separate Beignet checkout at the version in Roux's lockfile (currently `v0.46.2`) beside Roux at `../beignet`. In Roux run `npm ci` and `npm run link:beignet`. Application installs use the compiled dependency.
 
 `npm run test:live` runs three suites against beignet's regtest Docker stack, skipping unavailable nodes or coin kinds. The LND JIT suite verifies the peer connection, receive authorization and BOLT 11 hint encoding; it does not fund a channel or settle a payment. The LND and CLN direct-funding suites use each node's P2WPKH and P2TR coins to sign ownership proofs and funding witnesses. They exercise beignet's receiver engine over TCP, but stub its channel negotiation and do not broadcast or confirm a funding transaction. The CLN suite also asserts that cleanup releases the selected coin in CLN's fresh wallet snapshot.
 
@@ -333,7 +392,7 @@ The remaining wire suites cover:
 
 ## How it relates to beignet
 
-roux imports `beignet/lightning` and uses, unchanged: `transport.Peer` (Noise), `message` (the 44069 envelope), `liquidity` (JIT codecs and fee arithmetic), `directFunding` (envelope, frames, messages, the transport registry with its direct-peer and relay lanes, and `DirectFundingSender`, the payer engine), and `swaps` (the wire codecs, `verifyReverseSwapTerms`, `buildSwapHtlc`, `buildSwapClaimTx`, `extractSwapPreimage`). The provider side of a swap is beignet's `ReverseSwapProvider`; roux never holds or settles an invoice. beignet 0.15.0 is the first release with every API roux uses. The seam it plugs into is `IDfPeerMessaging`, the five-method interface beignet's engines already take, which is why an `LndPeerLink` can drive beignet's direct-funding payer engine without beignet knowing.
+roux imports `beignet/lightning` and uses, unchanged: `transport.Peer` (Noise), `message` (the 44069 envelope), `liquidity` (JIT codecs and fee arithmetic), `directFunding` (envelope, frames, messages, the transport registry with its direct-peer and relay lanes, and `DirectFundingSender`, the payer engine), and `swaps` (the wire codecs, `verifyReverseSwapTerms`, `buildSwapHtlc`, `buildSwapClaimTx`, `extractSwapPreimage`). Beignet runs the reverse and submarine providers. Roux uses Beignet 0.46.2 for its peer protocols and optional Iroh transport. The seam it plugs into is `IDfPeerMessaging`, the five-method interface beignet's engines already take, which is why an `LndPeerLink` can drive beignet's direct-funding payer engine without beignet knowing.
 
 Two constants are mirrored rather than imported because beignet keeps them private to its node class: the JIT hint's cltv delta (80) and the invoice's min final cltv (72). If beignet changes them, `src/jit/client.ts` should follow.
 

@@ -17,15 +17,8 @@
 
 import crypto from 'crypto';
 import { crypto as bcrypto, message, swaps } from 'beignet/lightning';
-import {
-	RouxLog,
-	RouxNetwork,
-	Sats,
-	assertPubkeyHex,
-	noopLog,
-	toSats
-} from '../types';
-import { IPeerLink } from '../link/types';
+import { RouxLog, RouxNetwork, Sats, assertPubkeyHex, noopLog } from '../types';
+import { IPeerLink, deliverIsolated } from '../link/types';
 import { exchange } from '../link/exchange';
 import {
 	EphemeralStorageError,
@@ -33,6 +26,13 @@ import {
 	MemoryStorage
 } from '../storage';
 import { ReverseSwapStore } from './store';
+import {
+	checkReplyTimeout,
+	requestSwapQuote,
+	swapFeeCeiling,
+	swapSats,
+	swapTimeoutError
+} from './request';
 import { ReverseSwap } from './reverse';
 import { SubmarineSwapClient } from './submarine-client';
 import {
@@ -46,6 +46,7 @@ import {
 	ISwapChain,
 	ISwapClientPolicy,
 	ISwapFunder,
+	ISwapInvoiceSource,
 	ISwapLightningPayer,
 	SwapError,
 	isTerminalReverseSwapState,
@@ -56,13 +57,15 @@ export interface ISwapClientOptions {
 	link: IPeerLink;
 	network: RouxNetwork;
 	payer?: ISwapLightningPayer;
+	/** Submarine invoice lookup and optional creation. Defaults to the payer's invoice methods. */
+	invoiceSource?: ISwapInvoiceSource;
 	/** Sends a submarine swap's coins; omit to fund by hand (attachFunding). */
 	funder?: ISwapFunder;
 	chain?: ISwapChain;
 	storage?: IWalletDataStorage;
 	/**
 	 * Refuse to create a swap whose record would live in ephemeral storage
-	 * (BeignetClient sets this when `storage` was defaulted and not allowed).
+	 * (the default when `storage` is omitted).
 	 */
 	refuseEphemeralStorage?: boolean;
 	policy?: Partial<ISwapClientPolicy>;
@@ -76,6 +79,8 @@ export interface ISwapQuoteParams {
 	direction: 'reverse' | 'submarine';
 	/** On-chain amount (received for reverse, locked for submarine); 0 asks for limits only. */
 	amountSat?: Sats;
+	/** Check withinPolicy against the same fee ceiling you intend to use for create. */
+	maxTotalFeeSat?: Sats;
 	timeoutMs?: number;
 }
 
@@ -94,7 +99,7 @@ export interface ISwapQuoteResult {
 	totalFeeSat: bigint;
 	minerFeeSat: bigint;
 	invoiceAmountMsat: bigint;
-	/** Whether this client's policy would accept such terms. */
+	/** Whether create fits policy at this amount, including the fee slack for an auto-minted submarine invoice. */
 	withinPolicy: boolean;
 }
 
@@ -145,26 +150,23 @@ export class SwapClient {
 			);
 		}
 		const submarine = params.direction === 'submarine';
-		const amountSat = toSats(params.amountSat ?? 0, 'amountSat');
-		const requestId = crypto.randomBytes(8);
-		const q = await exchange(this.options.link, {
-			peerHex: peer,
-			requestSubtype: message.BeignetCustomSubtype.SWAP_QUOTE_REQUEST,
-			requestPayload: swaps.encodeSwapQuoteRequest({
-				requestId,
-				direction: submarine
-					? swaps.SwapWireDirection.SUBMARINE
-					: swaps.SwapWireDirection.REVERSE,
-				amountSat
-			}),
-			replySubtype: message.BeignetCustomSubtype.SWAP_QUOTE,
-			requestId,
-			decode: swaps.decodeSwapQuote,
-			timeoutMs: params.timeoutMs ?? this.policy.replyTimeoutMs,
-			timeoutMessage: 'provider did not answer the swap quote'
-		});
+		const amountSat = swapSats(params.amountSat ?? 0, 'amountSat');
+		const feeCeiling = swapFeeCeiling(amountSat, params.maxTotalFeeSat);
+		const q = await requestSwapQuote(
+			this.options.link,
+			peer,
+			submarine
+				? swaps.SwapWireDirection.SUBMARINE
+				: swaps.SwapWireDirection.REVERSE,
+			amountSat,
+			params.timeoutMs ?? this.policy.replyTimeoutMs
+		);
+		const fee =
+			q.totalFeeSat + (submarine ? this.policy.submarineFeeSlackSat : 0n);
 		let withinPolicy =
 			q.accepted &&
+			(amountSat === 0n ||
+				(fee <= feeCeiling && (!submarine || fee < amountSat))) &&
 			q.refundDeltaBlocks >= this.policy.minRefundDeltaBlocks &&
 			q.refundDeltaBlocks <= this.policy.maxRefundDeltaBlocks;
 		if (withinPolicy && submarine) {
@@ -177,6 +179,7 @@ export class SwapClient {
 					invoiceMinFinalCltv: this.policy.invoiceFinalCltvBlocks,
 					policy: this.policy
 				}) === null &&
+				q.fundingConfirmations >= 1 &&
 				q.fundingConfirmations <= this.policy.maxProviderFundingConfirmations;
 		}
 		this.log('swap_quote', {
@@ -190,7 +193,7 @@ export class SwapClient {
 			accepted: q.accepted,
 			reason: q.accepted
 				? undefined
-				: `${swaps.SwapRefusalReason[q.reason]}${
+				: `${swaps.SwapRefusalReason[q.reason] ?? q.reason}${
 						q.reasonText ? `: ${q.reasonText}` : ''
 				  }`,
 			flatFeeSat: q.flatFeeSat,
@@ -244,6 +247,12 @@ export class ReverseSwapClient {
 	}
 
 	private wrap(record: IReverseSwapRecord): ReverseSwap {
+		if (record.network !== this.options.network) {
+			throw new SwapError(
+				`swap ${record.swapIdHex} belongs to ${record.network}, client uses ${this.options.network}`,
+				'storage'
+			);
+		}
 		const existing = this.live.get(record.swapIdHex);
 		if (existing) return existing;
 		const { payer, chain } = this.deps();
@@ -254,9 +263,13 @@ export class ReverseSwapClient {
 			store: this.store,
 			policy: this.policy,
 			log: this.log,
-			notify: (change) => {
-				for (const cb of this.listeners) cb(change);
-			}
+			notify: (change): void =>
+				deliverIsolated(this.listeners, change, (err) =>
+					this.log('swap_listener_failed', {
+						swapId: change.swapIdHex,
+						error: String(err)
+					})
+				)
 		});
 		this.live.set(record.swapIdHex, swap);
 		return swap;
@@ -281,22 +294,23 @@ export class ReverseSwapClient {
 	): Promise<ReverseSwap> {
 		const peer = assertPubkeyHex(providerPubkeyHex, 'provider pubkey');
 		const { payer, chain } = this.deps();
-		if (this.options.refuseEphemeralStorage) {
+		if (this.options.refuseEphemeralStorage ?? !this.options.storage) {
 			throw new EphemeralStorageError(
 				'a reverse swap (its claim key and preimage)'
 			);
 		}
-		const amountSat = toSats(params.amountSat, 'amountSat');
+		const amountSat = swapSats(params.amountSat, 'amountSat');
 		if (amountSat <= 0n)
 			throw new SwapError('amountSat must be positive', 'policy');
-		const maxTotalFeeSat =
-			params.maxTotalFeeSat !== undefined
-				? toSats(params.maxTotalFeeSat, 'maxTotalFeeSat')
-				: amountSat / 33n + 1_000n;
-		const preimage = params.preimage ?? crypto.randomBytes(32);
+		const maxTotalFeeSat = swapFeeCeiling(amountSat, params.maxTotalFeeSat);
+		const preimage = params.preimage
+			? Buffer.from(params.preimage)
+			: crypto.randomBytes(32);
 		if (preimage.length !== 32)
 			throw new SwapError('preimage must be 32 bytes', 'policy');
-		const claimKey = params.claimKey ?? crypto.randomBytes(32);
+		const claimKey = params.claimKey
+			? Buffer.from(params.claimKey)
+			: crypto.randomBytes(32);
 		if (!bcrypto.isValidPrivateKey(claimKey))
 			throw new SwapError('claimKey is not a valid scalar', 'policy');
 		const paymentHash = crypto.createHash('sha256').update(preimage).digest();
@@ -307,8 +321,24 @@ export class ReverseSwapClient {
 			);
 		}
 		const claimPubkey = bcrypto.getPublicKey(claimKey);
+		const timeoutMs = checkReplyTimeout(
+			params.timeoutMs ?? this.policy.replyTimeoutMs
+		);
+		let destination: Buffer;
+		if (params.destinationScript) {
+			destination = assertNativeSegwit(Buffer.from(params.destinationScript));
+		} else if (this.options.destination) {
+			destination = assertNativeSegwit(await this.options.destination());
+		} else if (payer.newDestinationScript) {
+			destination = assertNativeSegwit(await payer.newDestinationScript());
+		} else {
+			throw new SwapError(
+				'no claim destination: pass destinationScript or a payer that hands out addresses',
+				'destination'
+			);
+		}
 		const currentHeight = await chain.currentHeight();
-		if (!(currentHeight > 0))
+		if (!Number.isSafeInteger(currentHeight) || currentHeight < 1)
 			throw new SwapError('chain height unknown', 'not_configured');
 
 		const requestId = crypto.randomBytes(8);
@@ -327,8 +357,9 @@ export class ReverseSwapClient {
 			replySubtype: message.BeignetCustomSubtype.SWAP_CREATE_ACK,
 			requestId,
 			decode: swaps.decodeSwapCreateAck,
-			timeoutMs: params.timeoutMs ?? this.policy.replyTimeoutMs,
-			timeoutMessage: 'provider did not answer the swap create'
+			timeoutMs,
+			timeoutMessage: 'provider did not answer the swap create',
+			timeoutError: swapTimeoutError
 		});
 		let terms;
 		try {
@@ -340,6 +371,9 @@ export class ReverseSwapClient {
 				policy: this.policy,
 				maxTotalFeeSat
 			});
+			if (Date.now() >= terms.invoiceExpiresAt * 1000) {
+				throw new SwapError('provider returned an expired invoice', 'deadline');
+			}
 		} catch (err) {
 			this.log('swap_ack_rejected', {
 				provider: peer,
@@ -347,19 +381,6 @@ export class ReverseSwapClient {
 				error: err instanceof Error ? err.message : String(err)
 			});
 			throw err;
-		}
-		let destination: Buffer;
-		if (params.destinationScript) {
-			destination = assertNativeSegwit(params.destinationScript);
-		} else if (this.options.destination) {
-			destination = assertNativeSegwit(await this.options.destination());
-		} else if (payer.newDestinationScript) {
-			destination = assertNativeSegwit(await payer.newDestinationScript());
-		} else {
-			throw new SwapError(
-				'no claim destination: pass destinationScript or a payer that hands out addresses',
-				'destination'
-			);
 		}
 		const record: IReverseSwapRecord = {
 			version: 1,
@@ -387,7 +408,7 @@ export class ReverseSwapClient {
 			state: 'CREATED',
 			updatedAt: Date.now()
 		};
-		const stored = this.store.upsert(record);
+		const stored = this.store.insert(record);
 		this.log('swap_created', {
 			swapId: stored.swapIdHex,
 			provider: peer,
@@ -429,8 +450,8 @@ export class ReverseSwapClient {
 				report.terminal++;
 				continue;
 			}
-			const swap = this.wrap(record);
 			try {
+				const swap = this.wrap(record);
 				if (record.state === 'CREATED') {
 					const { payer, chain } = this.deps();
 					const known = await payer.trackPayment(
@@ -438,13 +459,23 @@ export class ReverseSwapClient {
 					);
 					const tip = await chain.currentHeight();
 					if (known.status === 'unknown') {
-						if (tip > record.refundHeight) {
+						if (
+							tip >= record.refundHeight - this.policy.claimSafetyBlocks ||
+							Date.now() >= record.invoiceExpiresAt * 1000
+						) {
 							swap.markExpired();
 							report.terminal++;
 							continue;
 						}
-						if (opts.pay) void swap.pay();
-						else {
+						if (opts.pay) {
+							// Hold invoices resolve after the claim. Keep reconciliation running.
+							swap.pay().catch((err) =>
+								this.log('swap_pay_failed', {
+									swapId: record.swapIdHex,
+									error: String(err)
+								})
+							);
+						} else {
 							report.needsPayment.push(swap);
 							continue;
 						}
@@ -455,7 +486,12 @@ export class ReverseSwapClient {
 				}
 				await swap.tick();
 				if (opts.run && !isTerminalReverseSwapState(swap.state))
-					void swap.run();
+					swap.run().catch((err) =>
+						this.log('swap_run_failed', {
+							swapId: record.swapIdHex,
+							error: String(err)
+						})
+					);
 				report.resumed.push(swap);
 			} catch (err) {
 				report.errors.push({

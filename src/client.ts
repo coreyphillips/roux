@@ -15,11 +15,12 @@ import {
 	MemoryStorage,
 	isEphemeralStorage
 } from './storage';
-import { webSocketSocketFactory, NoisePeerLink } from './link/noise-link';
 import { ISwapClientOptions, SwapClient } from './swaps/client';
 
 export interface IBeignetClientOptions {
 	link: IPeerLink;
+	/** The Lightning node identity when a separate link negotiates swaps. */
+	lightningNodeIdHex?: () => string | Promise<string>;
 	network: RouxNetwork;
 	/** Coins to pay direct-funding requests with. Omit for JIT only. */
 	wallet?: directFunding.IDfSenderWallet;
@@ -42,7 +43,7 @@ export interface IBeignetClientOptions {
 	 */
 	swaps?: Pick<
 		ISwapClientOptions,
-		'payer' | 'funder' | 'chain' | 'policy' | 'destination'
+		'payer' | 'invoiceSource' | 'funder' | 'chain' | 'policy' | 'destination'
 	>;
 	log?: RouxLog;
 }
@@ -118,6 +119,11 @@ export class BeignetClient {
 		await this.options.link.open?.();
 	}
 
+	/** Identity of the Lightning node that pays and receives invoices. */
+	async lightningNodeIdHex(): Promise<string> {
+		return this.options.lightningNodeIdHex?.() ?? this.nodeIdHex();
+	}
+
 	/** Our identity as the beignet node sees it. */
 	nodeIdHex(): string {
 		return this.options.link.nodeIdHex();
@@ -129,16 +135,18 @@ export class BeignetClient {
 	 * what the JIT and direct-funding calls take.
 	 */
 	async connect(uri: string): Promise<INodeUri> {
-		await this.open();
 		const parsed = parseNodeUri(uri);
 		const link = this.options.link;
-		if (parsed.webSocketUrl && link instanceof NoisePeerLink) {
-			await link.connectPeer(
-				parsed.pubkeyHex,
-				parsed.host,
-				parsed.port,
-				webSocketSocketFactory(parsed.webSocketUrl)
+		if ((parsed.iroh || parsed.webSocketUrl) && !link.connectNode) {
+			throw new Error(
+				`This peer link requires a TCP node URI. Use NoisePeerLink or a link implementing connectNode for ${
+					parsed.iroh ? 'Iroh' : 'WebSocket'
+				}.`
 			);
+		}
+		await this.open();
+		if (link.connectNode) {
+			await link.connectNode(parsed);
 		} else {
 			await link.connectPeer(parsed.pubkeyHex, parsed.host, parsed.port);
 		}

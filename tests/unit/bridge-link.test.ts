@@ -12,7 +12,10 @@ import { freePort, waitFor } from '../helpers';
 const OUR_ID = '02' + 'ee'.repeat(32);
 const LSP_ID = '03' + 'ff'.repeat(32);
 
-async function fakeBridge(token: string): Promise<{
+async function fakeBridge(
+	token: string,
+	onPeers?: (res: http.ServerResponse) => void
+): Promise<{
 	port: number;
 	calls: Array<{ method: string; path: string; body: Record<string, unknown> }>;
 	push(frame: { peer: string; type: number; payload: string }): void;
@@ -43,6 +46,7 @@ async function fakeBridge(token: string): Promise<{
 				case 'GET /info':
 					return json({ nodeId: OUR_ID });
 				case 'GET /peers':
+					if (onPeers) return onPeers(res);
 					return json({ peers: [...peers] });
 				case 'POST /connect':
 					peers.add(String(body.pubkey));
@@ -150,6 +154,33 @@ describe('BridgePeerLink over a fake LDK bridge', function () {
 			expect(grant.interceptScidHex).to.equal('ffffff0000aa00bb');
 			expect(grant.feeMode).to.equal('hop');
 			expect(grant.routeHint.feeBaseMsat).to.equal(100_000);
+		} finally {
+			await link.close();
+			await bridge.close();
+		}
+	});
+
+	it('aborts an opening peer refresh and releases the link on close', async () => {
+		let requested = false;
+		const bridge = await fakeBridge('secret', () => {
+			requested = true;
+		});
+		const link = new BridgePeerLink({
+			host: '127.0.0.1',
+			port: bridge.port,
+			token: 'secret',
+			peerRefreshMs: 5
+		});
+		try {
+			const result = Promise.allSettled([link.open()]);
+			await waitFor(() => requested, 'opening peer refresh');
+			await link.close();
+			expect((await result)[0].status).to.equal('rejected');
+			expect(bridge.calls.some((call) => call.path === '/events')).to.equal(
+				false
+			);
+			expect(() => link.nodeIdHex()).to.throw(/has not completed/);
+			expect(link.isPeerConnected(LSP_ID)).to.equal(false);
 		} finally {
 			await link.close();
 			await bridge.close();

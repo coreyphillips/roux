@@ -1,32 +1,33 @@
 # Running the examples
 
-Roux supports JIT inbound liquidity, paying beignet direct-funding requests, and reverse swaps from Lightning to on-chain bitcoin. The reverse provider is merged into beignet master. Submarine swaps from on-chain funds to a Lightning invoice still need provider and client implementations, tracked in [beignet #737](https://github.com/coreyphillips/beignet/issues/737).
+LND and Core Lightning examples cover both swap directions. A reverse swap pays a Lightning invoice and claims bitcoin on chain. A submarine swap funds an on-chain contract and receives a Lightning payment. Choose the example for the node that controls your wallet.
 
-| Instance                     | JIT receive                                                                          | Pay a direct-funding request                              | Reverse swap                                                                              |
-| ---------------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| LND                          | Supplied REST link and invoice script; configure channel acceptance                  | Supplied wallet adapter; keys stay in LND                 | Supplied link, payer and runnable example                                                 |
-| CLN                          | Supplied clnrest link; application invoice and channel integration required          | Supplied wallet adapter; keys stay in CLN                 | Supplied link, payer and runnable example                                                 |
-| rust-lightning application   | Integrate the reference handler, HTTP bridge, invoice builder and channel acceptance | Export test coins and keys, or implement a wallet adapter | Integrate the bridge and implement ISwapLightningPayer; no runnable swap example supplied |
-| Existing `ldk-node` instance | No ready-made adapter supplied                                                       | No ready-made node wallet adapter supplied                | No ready-made adapter supplied                                                            |
+| Node | Reverse swap | Submarine swap |
+| --- | --- | --- |
+| LND | [Lightning to on-chain](#lnd-lightning-to-on-chain-reverse-swap) | [On-chain to Lightning](#lnd-on-chain-to-lightning-submarine-swap) |
+| Core Lightning | [Lightning to on-chain](#cln-lightning-to-on-chain-reverse-swap) | [On-chain to Lightning](#cln-on-chain-to-lightning-submarine-swap) |
+
+The [integration guide](../README.md) describes the interfaces for other wallets and nodes. The [LDK bridge](ldk-bridge/README.md) shows how a rust-lightning application can exchange peer messages. Its host supplies payment, invoice and wallet operations.
 
 ## Local setup
 
-Use Node 18 or later. Build the local beignet master checkout containing merged PRs #734 to #736 and #738 to #740 (included in the local 0.15.0 checkout), then install and build roux:
+From the Roux checkout, install the locked dependencies with a supported Node.js release, such as Node 24.22.1. This also builds the library. Beignet comes from npm.
 
 ```bash
-cd /path/to/beignet
-npm install
-npm run build
-cd /path/to/roux
-npm install
-npm run build
+npm ci
 ```
 
-The local dependency in `package.json` points to `../synonym/beignet`. Adjust it if your directory layout differs. These commands use that checkout and do not assume an npm release.
+The commands below use regtest. Replace the placeholders with values for your node and provider. The node, chain backend and provider must use the same Bitcoin network. On regtest, mine blocks to confirm funding, claims and refunds.
 
-The commands below use regtest. Replace values in angle brackets with your instance's values. All participating nodes, coins, requests and chain backends must use the same network. The beignet provider must enable the relevant service and accept the requested amount and fee policy.
+### Swap configuration
 
-The LND scripts disable TLS certificate verification for local testing. For a deployed integration, pass LND's certificate through the adapters' `ca` option, enable certificate verification and apply the same settings to invoice RPC calls. HTTPS is the default. The JIT and direct-funding scripts accept `LND_TLS=false` for local HTTP endpoints. The reverse-swap script currently uses HTTPS; an HTTP integration must set `https: false` on both its LndPeerLink and LndPayer options.
+- Set `BEIGNET_PROVIDER` to the provider's node URI. A `pubkey@host:port` URI uses your LND or CLN peer connection. When Beignet Umbrel advertises `pubkey@iroh:endpoint-id?relay=...`, use the same full pairing URI a Chicory client would use and set `ROUX_PEER_KEY` to a dedicated, randomly generated 32-byte secp256k1 private key in hex. Keep that key with your recovery data and reuse it on restart so the provider recognizes the same peer. LND or CLN still handles Lightning payments and wallet operations.
+- Set `LND_CA` or `CLN_CA` to a PEM certificate path when your node uses a private CA or self-signed certificate. HTTPS certificate verification is enabled by default. For a disposable local regtest node, `NODE_TLS_INSECURE=1` disables verification for these examples.
+- Set `SWAP_STORE` to a wallet file used only with that node, network and provider. The default is `~/.roux/swaps.json`. Back up the file and restrict access because it contains claim or refund keys. Run one process at a time against the same file.
+- Set `AMOUNT_SATS` to the on-chain swap amount. Set `MAX_FEE_SATS` to cap the quoted provider fee, which is checked again during creation. Your wallet also pays applicable routing and on-chain transaction fees.
+- On restart, repeat the same command with `RESUME=1` to reconcile the selected direction. Recovery reports swaps awaiting payment authorization, funding, or wallet inspection. Keep the client running until outstanding claims or refunds confirm.
+
+The separate JIT and direct-funding examples below use local test TLS settings. For a deployed integration, configure the trusted certificate through the adapters' `ca` option and any direct invoice RPC calls. The LND JIT and direct-funding scripts accept `LND_TLS=false` for local HTTP endpoints.
 
 ## LND: receive with JIT liquidity
 
@@ -50,52 +51,50 @@ The output contains the invoice and payment hash. Pay that invoice from another 
 
 ## LND: Lightning to on-chain (reverse swap)
 
-[lnd-reverse-swap.ts](lnd-reverse-swap.ts) moves Lightning balance to LND's own on-chain wallet through a beignet provider. roux verifies the provider's terms, writes the swap record (claim key and preimage included) to `~/.roux/swaps.json` before LND pays, waits for one confirmation of the provider's funding, claims the contract to an LND address through Bitcoin Core, and prints the final swap state and confirmed claim transaction ID.
+[lnd-reverse-swap.ts](lnd-reverse-swap.ts) moves Lightning balance to LND's own on-chain wallet through a beignet provider. roux verifies the provider's terms, writes the swap record (claim key and preimage included) to the selected wallet file before LND pays, waits for one confirmation of the provider's funding, claims the contract to an LND address through Bitcoin Core, and prints the final swap state and confirmed claim transaction ID.
 
-The beignet provider needs `BEIGNET_SWAPS=true` and spendable on-chain funds. Your node needs enough outbound Lightning liquidity and a route to the provider. Bitcoin Core must track the same network and provide the RPC used to verify and broadcast the claim. No JIT channel acceptor is needed for this flow over existing channels. The on-chain claim pays a miner fee, in addition to the provider's quoted swap fees.
+The Beignet provider needs `BEIGNET_SWAPS=true` and spendable on-chain funds. Your node needs enough outbound Lightning liquidity and a route to the provider. Bitcoin Core must track the same network and provide the RPC used to verify and broadcast the claim. No JIT channel acceptor is needed for this flow over existing channels. The on-chain claim pays a miner fee, in addition to the provider's quoted swap fees.
 
 ```bash
-LND_REST='127.0.0.1:8080' LND_MACAROON='<macaroon hex>' \
+LND_REST='127.0.0.1:8080' LND_MACAROON='<macaroon hex>' LND_CA='/path/to/tls.cert' \
 BEIGNET_PROVIDER='<compressed node pubkey>@<host>:<port>' \
 BITCOIN_RPC='127.0.0.1:18443' BITCOIN_RPC_USER=u BITCOIN_RPC_PASS=p \
 NETWORK=regtest AMOUNT_SATS=100000 npm run example:lnd-reverse-swap
 ```
-
-`RESUME=1` re-checks every unresolved swap in the file instead of opening a new one. Treat `~/.roux/swaps.json` as a wallet file.
 
 ## CLN: Lightning to on-chain (reverse swap)
 
 [cln-reverse-swap.ts](cln-reverse-swap.ts) is the CLN twin (`CLN_REST`, `CLN_RUNE`; the rune needs getinfo, listpeers, connect, sendcustommsg, pay, listpays and newaddr; the `ws` package must be installed for clnrest's notifications).
 
 ```bash
-CLN_REST='127.0.0.1:3010' CLN_RUNE='<rune>' BEIGNET_PROVIDER='<pubkey>@<host>:<port>' \
+CLN_REST='127.0.0.1:3010' CLN_RUNE='<rune>' CLN_CA='/path/to/ca.pem' \
+BEIGNET_PROVIDER='<pubkey>@<host>:<port>' \
 BITCOIN_RPC='127.0.0.1:18443' BITCOIN_RPC_USER=u BITCOIN_RPC_PASS=p \
 NETWORK=regtest AMOUNT_SATS=100000 npm run example:cln-reverse-swap
 ```
 
-Both reverse examples use `~/.roux/swaps.json`. Use a separate storage path for independent nodes or networks. On regtest, mine blocks to confirm the provider's funding and your claim. Live tests sharing the same Docker node should run sequentially, including Roux and beignet CLN suites.
-
 ## LND: on-chain to Lightning (submarine swap)
 
-[lnd-submarine-swap.ts](lnd-submarine-swap.ts) moves an on-chain coin from LND's wallet into LND's own Lightning balance through a beignet provider running the submarine role (`BEIGNET_SWAP_SUBMARINE=true`). roux quotes, has LND mint the invoice (or takes `INVOICE=<bolt11>` of your own for exactly the quoted amount), verifies the provider's terms and the CLTV fit, writes the record (refund key included) to `~/.roux/swaps.json` before anything is funded, pays the contract from LND's wallet through `sendcoins`, and follows the swap: SETTLED once the provider pays the invoice and claims, or REFUNDED after the refund height. The refund never goes out while LND holds the provider's HTLC, and the process (or `RESUME=1`) must be running past the refund height for it to happen.
+[lnd-submarine-swap.ts](lnd-submarine-swap.ts) moves an on-chain coin from LND's wallet into LND's own Lightning balance through a beignet provider running the submarine role (`BEIGNET_SWAPS=true` and `BEIGNET_SWAP_SUBMARINE=true`). roux quotes, has LND mint the invoice (or takes `INVOICE=<bolt11>` of your own for exactly the quoted amount), verifies the provider's terms and the CLTV fit, writes the record (refund key included) to the selected wallet file before anything is funded, pays the contract from LND's wallet through `sendcoins`, and follows the swap: SETTLED once the provider pays the invoice and claims, or REFUNDED after the refund height. The refund never goes out while LND holds the provider's HTLC, and the process (or `RESUME=1`) must be running past the refund height for it to happen.
 
 The provider needs outbound Lightning liquidity toward your node and a route to it. Your node needs a channel already; a swap into a channel the provider would open for you at the same time is refused. LND needs `invoices:read`, `invoices:write` and `onchain:write` on top of the reverse permissions.
 
 ```bash
-LND_REST='127.0.0.1:8080' LND_MACAROON='<macaroon hex>' \
+LND_REST='127.0.0.1:8080' LND_MACAROON='<macaroon hex>' LND_CA='/path/to/tls.cert' \
 BEIGNET_PROVIDER='<compressed node pubkey>@<host>:<port>' \
 BITCOIN_RPC='127.0.0.1:18443' BITCOIN_RPC_USER=u BITCOIN_RPC_PASS=p \
 NETWORK=regtest AMOUNT_SATS=100000 npm run example:lnd-submarine-swap
 ```
 
-`RESUME=1` re-checks every unresolved swap in the file; a swap whose funding call was made and its reply lost is reported and never funded again by the tool, since the coins may be on chain: check the wallet, then `attachFunding(txid)` or `fund({ force: true })`.
+If recovery reports unknown funding, check your wallet history for the contract payment. Use `attachFunding(txid)` when you find it. Only use `fund({ force: true })` once you have established that the first payment never went out.
 
 ## CLN: on-chain to Lightning (submarine swap)
 
 [cln-submarine-swap.ts](cln-submarine-swap.ts) is the CLN twin (`CLN_REST`, `CLN_RUNE`; the rune needs getinfo, listpeers, connect, sendcustommsg, invoice, listinvoices, listpeerchannels (CLN 23.02 or later, to see an HTLC parked on an unpaid invoice), withdraw, listtransactions and newaddr; the `ws` package must be installed for clnrest's notifications).
 
 ```bash
-CLN_REST='127.0.0.1:3010' CLN_RUNE='<rune>' BEIGNET_PROVIDER='<pubkey>@<host>:<port>' \
+CLN_REST='127.0.0.1:3010' CLN_RUNE='<rune>' CLN_CA='/path/to/ca.pem' \
+BEIGNET_PROVIDER='<pubkey>@<host>:<port>' \
 BITCOIN_RPC='127.0.0.1:18443' BITCOIN_RPC_USER=u BITCOIN_RPC_PASS=p \
 NETWORK=regtest AMOUNT_SATS=100000 npm run example:cln-submarine-swap
 ```

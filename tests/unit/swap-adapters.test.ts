@@ -20,12 +20,19 @@ import {
 	BitcoinCoreChain,
 	ClnPayer,
 	ElectrumChain,
+	feeForRate,
 	FileStorage,
+	LndFunder,
 	LndPayer,
+	NoisePeerLink,
+	createLndClient,
+	createClnClient,
 	ReverseSwapStore
 } from '../../src';
 import { IReverseSwapRecord } from '../../src/swaps/types';
 import { freePort } from '../helpers';
+import { BoltzService } from '../../src/boltz';
+import { MockChain } from '../swaps/mock-chain';
 
 type Handler = (
 	method: string,
@@ -66,6 +73,56 @@ function json(res: http.ServerResponse, o: unknown, status = 200): void {
 
 const PREIMAGE = crypto.randomBytes(32);
 const HASH = crypto.createHash('sha256').update(PREIMAGE).digest();
+
+describe('Boltz GetInfo with a dedicated protocol peer', function () {
+	for (const node of ['lnd', 'cln'] as const) {
+		it(`reads the ${node} identity for both gRPC public key fields`, async function () {
+			const id = bcrypto.getPublicKey(Buffer.alloc(32, 7)).toString('hex');
+			const rpc = await fakeServer((method, url, _body, res) => {
+				if (url !== '/v1/getinfo') return json(res, {}, 404);
+				return json(res, method === 'GET' ? { identity_pubkey: id } : { id });
+			});
+			const network = 'regtest' as const;
+			const link = new NoisePeerLink({
+				network,
+				privateKey: Buffer.alloc(32, 1)
+			});
+			const chain = new MockChain();
+			const options = {
+				network,
+				host: '127.0.0.1',
+				port: rpc.port,
+				https: false,
+				link,
+				chain
+			};
+			const client =
+				node === 'lnd'
+					? createLndClient({ ...options, macaroonHex: 'abcd' })
+					: createClnClient({ ...options, rune: 'test' });
+			try {
+				const service = new BoltzService({
+					node,
+					network,
+					client,
+					chain,
+					provider: id
+				});
+				const info = await service.getInfo();
+				expect(info.node_pubkey).to.equal(id);
+				expect(info.lnd_pubkey).to.equal(id);
+				expect(client.nodeIdHex()).to.equal(link.nodeIdHex());
+				expect(client.nodeIdHex()).not.to.equal(id);
+				expect(rpc.calls.map((call) => call.method)).to.deep.equal([
+					node === 'lnd' ? 'GET' : 'POST'
+				]);
+			} finally {
+				await client.close();
+				await rpc.close();
+			}
+		});
+	}
+});
 
 describe('LndPayer', function () {
 	it('pays through the synchronous send, tracks by hash, hands out an address', async function () {
@@ -520,6 +577,95 @@ describe('BitcoinCoreChain', function () {
 		expect(await fresh.confirmations(claim.getId())).to.equal(1);
 		await server.close();
 	});
+
+	it('surfaces Core outages and rejected broadcasts', async function () {
+		const server = await fakeServer((_method, _url, body, res) => {
+			const broadcast =
+				(body as { method: string }).method === 'sendrawtransaction';
+			json(res, {
+				error: broadcast
+					? { code: -26, message: 'input already spent' }
+					: { code: -28, message: 'Loading block index' }
+			});
+		});
+		const chain = new BitcoinCoreChain({
+			host: '127.0.0.1',
+			port: server.port,
+			user: 'u',
+			pass: 'p'
+		});
+		try {
+			const reads = await Promise.allSettled([
+				chain.getTransaction(txid),
+				chain.confirmations(txid)
+			]);
+			for (const read of reads) {
+				expect(read.status).to.equal('rejected');
+				if (read.status === 'rejected')
+					expect(read.reason.message).to.contain('Loading block index');
+			}
+			expect(
+				await chain.broadcast(tx.toHex()).catch((err: Error) => err.message)
+			).to.contain('input already spent');
+		} finally {
+			await server.close();
+		}
+	});
+});
+
+describe('LndFunder', function () {
+	it('recovers the contract output after change using a labelled raw transaction', async function () {
+		const contract = bitcoin.payments.p2wpkh({
+			hash: Buffer.alloc(20, 1),
+			network: bitcoin.networks.regtest
+		});
+		const tx = new bitcoin.Transaction();
+		tx.addInput(Buffer.alloc(32, 1), 0);
+		tx.addOutput(Buffer.from('0014' + '22'.repeat(20), 'hex'), 2000);
+		tx.addOutput(contract.output!, 10_000);
+		const server = await fakeServer((_method, _url, _body, res) =>
+			json(res, {
+				transactions: [
+					{ label: 'swap', tx_hash: tx.getId(), raw_tx_hex: tx.toHex() }
+				]
+			})
+		);
+		try {
+			const funder = new LndFunder({
+				host: '127.0.0.1',
+				port: server.port,
+				macaroonHex: 'ab',
+				network: 'regtest',
+				https: false
+			});
+			expect(await funder.findFunding(contract.address!, 'swap')).to.deep.equal(
+				{ txidHex: tx.getId(), vout: 1 }
+			);
+		} finally {
+			await server.close();
+		}
+	});
+});
+
+describe('swap transaction fees', function () {
+	it('sizes a spend when a 1000 sat fee would make the output dust', function () {
+		const build = (fee: bigint): bitcoin.Transaction => {
+			const amount = 1000n - fee;
+			if (amount < 330n) throw new Error('dust');
+			const tx = new bitcoin.Transaction();
+			tx.addInput(Buffer.alloc(32, 1), 0);
+			tx.addOutput(
+				Buffer.from('0014' + '11'.repeat(20), 'hex'),
+				Number(amount)
+			);
+			return tx;
+		};
+		const spend = feeForRate(build, 1, { maxFeeSat: 400n });
+		expect(spend.feeSat).to.equal(BigInt(spend.tx.virtualSize() + 2));
+		expect(() => feeForRate(build, Infinity, { maxFeeSat: 400n })).to.throw(
+			'finite'
+		);
+	});
 });
 
 describe('ElectrumChain', function () {
@@ -581,6 +727,42 @@ describe('ElectrumChain', function () {
 		};
 		return { backend: b, funding, spend, history };
 	}
+
+	it('retries failed subscriptions and follows a decreasing tip', async function () {
+		const { backend: b, funding } = backend(true);
+		let attempts = 0;
+		let header: (height: number) => void;
+		b.subscribeToHeaders = async (cb): Promise<void> => {
+			if (++attempts === 1) throw new Error('backend unavailable');
+			header = cb;
+			cb(510);
+		};
+		const chain = new ElectrumChain(b);
+		expect(
+			await chain.currentHeight().catch((err: Error) => err.message)
+		).to.equal('backend unavailable');
+		expect(await chain.confirmations(funding.getId())).to.equal(11);
+		header!(500);
+		expect((await chain.getOutput(funding.getId(), 0))?.confirmations).to.equal(
+			1
+		);
+		header!(498);
+		expect(await chain.confirmations(funding.getId())).to.equal(0);
+	});
+
+	it('requires complete history to verify an outpoint without listunspent', async function () {
+		const { backend: b, funding, history } = backend(false);
+		history
+			.values()
+			.next()
+			.value!.push({ txid: 'ff'.repeat(32), height: 0 });
+		const chain = new ElectrumChain(b);
+		expect(
+			await chain
+				.getOutput(funding.getId(), 0)
+				.catch((err: Error) => err.message)
+		).to.contain('Cannot verify unspent');
+	});
 
 	for (const withUnspent of [true, false]) {
 		it(`answers height, outputs, spends and confirmations ${

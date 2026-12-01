@@ -6,8 +6,10 @@
  * onchain:read.
  */
 
+import { Transaction } from 'bitcoinjs-lib';
 import { RouxLog, RouxNetwork, noopLog } from '../types';
 import { IHttpEndpoint, requestJson } from '../link/http';
+import { toOutputScript } from './verify';
 import { ISwapFunder } from './types';
 
 export interface ILndFunderOptions {
@@ -27,6 +29,7 @@ export interface ILndFunderOptions {
 interface ILndTransaction {
 	tx_hash: string;
 	label?: string;
+	raw_tx_hex?: string;
 	output_details?: Array<{ address?: string; output_index?: string | number }>;
 }
 
@@ -83,9 +86,17 @@ export class LndFunder implements ISwapFunder {
 		for (const tx of res.transactions) {
 			const details = tx.output_details ?? [];
 			const byAddress = details.find((d) => d.address === address);
-			if (tx.label === label || byAddress) {
-				const vout = Number(byAddress?.output_index ?? 0);
-				return { txidHex: tx.tx_hash, vout: Number.isFinite(vout) ? vout : 0 };
+			if (byAddress?.output_index != null) {
+				const vout = Number(byAddress.output_index);
+				if (Number.isSafeInteger(vout) && vout >= 0)
+					return { txidHex: tx.tx_hash, vout };
+			}
+			if ((tx.label === label || byAddress) && tx.raw_tx_hex) {
+				const raw = Transaction.fromHex(tx.raw_tx_hex);
+				const script = toOutputScript(address, this.options.network);
+				const vout = raw.outs.findIndex((out) => out.script.equals(script));
+				if (vout !== -1 && raw.getId() === tx.tx_hash)
+					return { txidHex: tx.tx_hash, vout };
 			}
 		}
 		return null;

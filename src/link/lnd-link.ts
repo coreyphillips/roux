@@ -53,11 +53,13 @@ export class LndPeerLink implements IPeerLink {
 	private stream: IStreamHandle | null = null;
 	private refreshTimer: NodeJS.Timeout | null = null;
 	private opening: Promise<void> | null = null;
-	private closed = false;
+	private readonly shutdown = new AbortController();
+	private resubscribeTimer?: NodeJS.Timeout;
 
 	constructor(private readonly options: ILndPeerLinkOptions) {
 		this.ep = {
 			host: options.host,
+			signal: this.shutdown.signal,
 			port: options.port ?? 8080,
 			https: options.https,
 			ca: options.ca,
@@ -67,18 +69,24 @@ export class LndPeerLink implements IPeerLink {
 		this.log = options.log ?? noopLog;
 	}
 
+	/** Read the node identity without opening the peer notification stream. */
+	async readNodeId(): Promise<string> {
+		const info = await requestJson<{ identity_pubkey: string }>(
+			this.ep,
+			'GET',
+			'/v1/getinfo'
+		);
+		return info.identity_pubkey.toLowerCase();
+	}
+
 	async open(): Promise<void> {
-		if (this.closed) throw new Error('link is closed');
-		if (this.nodeId) return;
+		this.shutdown.signal.throwIfAborted();
 		if (this.opening) return this.opening;
+		if (this.nodeId) return;
 		this.opening = (async (): Promise<void> => {
-			const info = await requestJson<{ identity_pubkey: string }>(
-				this.ep,
-				'GET',
-				'/v1/getinfo'
-			);
-			this.nodeId = info.identity_pubkey.toLowerCase();
+			const nodeId = await this.readNodeId();
 			await this.refreshPeers();
+			this.shutdown.signal.throwIfAborted();
 			this.subscribe();
 			const every = this.options.peerRefreshMs ?? 10_000;
 			this.refreshTimer = setInterval(() => {
@@ -87,9 +95,13 @@ export class LndPeerLink implements IPeerLink {
 				);
 			}, every);
 			this.refreshTimer.unref?.();
+			this.nodeId = nodeId;
 		})();
 		try {
 			await this.opening;
+		} catch (err) {
+			this.connected.clear();
+			throw err;
 		} finally {
 			this.opening = null;
 		}
@@ -158,7 +170,12 @@ export class LndPeerLink implements IPeerLink {
 	}
 
 	async close(): Promise<void> {
-		this.closed = true;
+		if (this.shutdown.signal.aborted) return;
+		this.shutdown.abort(new Error('link is closed'));
+		clearTimeout(this.resubscribeTimer);
+		this.resubscribeTimer = undefined;
+		this.nodeId = null;
+		this.connected.clear();
 		if (this.refreshTimer) clearInterval(this.refreshTimer);
 		this.refreshTimer = null;
 		this.stream?.close();
@@ -174,13 +191,14 @@ export class LndPeerLink implements IPeerLink {
 			'GET',
 			'/v1/peers'
 		);
+		this.shutdown.signal.throwIfAborted();
 		this.connected.clear();
 		for (const p of res.peers ?? [])
 			this.connected.add(p.pub_key.toLowerCase());
 	}
 
 	private subscribe(): void {
-		if (this.closed) return;
+		if (this.shutdown.signal.aborted) return;
 		this.stream = streamLines(
 			this.ep,
 			'GET',
@@ -191,14 +209,15 @@ export class LndPeerLink implements IPeerLink {
 			.catch((err) => this.log('lnd_subscribe_error', { error: String(err) }))
 			.then(() => {
 				this.stream = null;
-				if (this.closed) return;
+				if (this.shutdown.signal.aborted) return;
 				const delay = this.options.resubscribeDelayMs ?? 2_000;
-				const t = setTimeout(() => this.subscribe(), delay);
-				t.unref?.();
+				this.resubscribeTimer = setTimeout(() => this.subscribe(), delay);
+				this.resubscribeTimer.unref?.();
 			});
 	}
 
 	private onLine(line: string): void {
+		if (this.shutdown.signal.aborted) return;
 		let parsed: { result?: ILndCustomMessage; error?: unknown };
 		try {
 			parsed = JSON.parse(line);

@@ -11,8 +11,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as grpc from '@grpc/grpc-js';
+import { MockChain } from '../swaps/mock-chain';
+import { NoisePeerLink, noopLog } from '../../src';
 import {
 	RpcAuth,
+	buildDaemonClient,
 	lndMacaroonHex,
 	loadBoltzDaemonConfig,
 	mintMacaroon,
@@ -156,6 +159,53 @@ port = 3011
 			pass: 'pa:ss'
 		});
 		expect(c.storePath).to.equal(path.join(h, 'elsewhere.json'));
+	});
+
+	it('keeps the Iroh daemon identity in the swap store across restarts', async function () {
+		const h = home();
+		const file = path.join(h, 'boltz.toml');
+		const provider = `${PROVIDER.split('@')[0]}@iroh:${'12'.repeat(32)}`;
+		write(
+			file,
+			`[LND]\nmacaroon = "${'ab'.repeat(
+				32
+			)}"\n[Roux.Bitcoind]\nuser = "u"\npass = "p"`
+		);
+		const args = ['--datadir', h, '--roux.provider', provider];
+		const config = loadBoltzDaemonConfig(args, h);
+		const client = buildDaemonClient(config, new MockChain(), noopLog);
+		expect(client.link).to.be.instanceOf(NoisePeerLink);
+		const identity = client.nodeIdHex();
+		await client.close();
+		expect(fs.statSync(config.storePath).mode & 0o777).to.equal(0o600);
+		const restored = buildDaemonClient(config, new MockChain(), noopLog);
+		expect(restored.nodeIdHex()).to.equal(identity);
+		await restored.close();
+
+		const keyFile = path.join(h, 'peer.key');
+		write(keyFile, '01'.repeat(32));
+		const supplied = loadBoltzDaemonConfig(
+			[...args, '--roux.peer-key-file', keyFile],
+			h
+		);
+		expect(() =>
+			buildDaemonClient(supplied, new MockChain(), noopLog)
+		).to.throw(/differs from the identity/);
+		supplied.storePath = path.join(h, 'second.json');
+		supplied.node = 'cln';
+		supplied.cln = { host: '127.0.0.1', port: 3010, rune: 'test' };
+		const cln = buildDaemonClient(supplied, new MockChain(), noopLog);
+		const expected = new NoisePeerLink({
+			network: supplied.network,
+			privateKey: Buffer.alloc(32, 1)
+		});
+		expect(cln.nodeIdHex()).to.equal(expected.nodeIdHex());
+		await cln.close();
+		await expected.close();
+		write(keyFile, '00'.repeat(32));
+		expect(() =>
+			buildDaemonClient(supplied, new MockChain(), noopLog)
+		).to.throw(/invalid Iroh peer key/i);
 	});
 
 	it('refuses a config with no provider, an unknown network or an unknown policy key', function () {

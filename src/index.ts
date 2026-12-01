@@ -162,6 +162,7 @@ export type {
 	ISwapCreatedInvoice,
 	ISwapFunder,
 	ISwapFundingCandidate,
+	ISwapInvoiceSource,
 	ISwapInvoiceStatus,
 	ISwapLightningPayer,
 	ISwapPaymentStatus,

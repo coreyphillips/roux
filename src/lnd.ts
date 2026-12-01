@@ -12,6 +12,7 @@ import { LndWallet } from './direct-funding/lnd-wallet';
 import { LndPayer } from './swaps/lnd-payer';
 import { LndFunder } from './swaps/lnd-funder';
 import { IHttpEndpoint } from './link/http';
+import type { IPeerLink } from './link/types';
 import { RouxLog, RouxNetwork } from './types';
 
 export { LndPeerLink } from './link/lnd-link';
@@ -28,6 +29,11 @@ export interface ILndClientOptions
 		IBeignetClientOptions,
 		'storage' | 'allowEphemeralStorage' | 'jit' | 'sender' | 'log'
 	> {
+	/**
+	 * Replace the node's peer link for all protocols. A standalone link is
+	 * suitable for swaps. JIT channel delivery requires the receiving node's identity.
+	 */
+	link?: IPeerLink;
 	host: string;
 	/** REST port (default 8080). */
 	port?: number;
@@ -60,9 +66,13 @@ export function createLndClient(options: ILndClientOptions): BeignetClient {
 		rejectUnauthorized: options.rejectUnauthorized,
 		log
 	};
+	const nodeLink = new LndPeerLink(rest);
 	return new BeignetClient({
 		network: options.network,
-		link: new LndPeerLink(rest),
+		link: options.link ?? nodeLink,
+		lightningNodeIdHex: options.link
+			? (): Promise<string> => nodeLink.readNodeId()
+			: undefined,
 		wallet: new LndWallet({
 			...rest,
 			network: options.network,

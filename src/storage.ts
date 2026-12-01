@@ -49,24 +49,27 @@ export class MemoryStorage implements IWalletDataStorage {
  * the device is what stops a retry from paying twice.
  */
 export class FileStorage implements IWalletDataStorage {
-	private rows: Record<string, string> | null = null;
-
 	constructor(private readonly filePath: string) {}
 
 	private load(): Record<string, string> {
-		if (this.rows) return this.rows;
 		try {
 			const raw = fs.readFileSync(this.filePath, 'utf8');
 			const parsed = JSON.parse(raw) as unknown;
-			this.rows =
-				parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-					? (parsed as Record<string, string>)
-					: {};
+			if (
+				!parsed ||
+				typeof parsed !== 'object' ||
+				Array.isArray(parsed) ||
+				!Object.values(parsed).every((value) => typeof value === 'string')
+			) {
+				throw new Error(
+					'Invalid wallet storage file. Expected a map of string values.'
+				);
+			}
+			return Object.assign(Object.create(null), parsed);
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-			this.rows = {};
+			return Object.create(null);
 		}
-		return this.rows;
 	}
 
 	saveWalletData(key: string, value: string): void {
@@ -96,9 +99,9 @@ export function isEphemeralStorage(storage: IWalletDataStorage): boolean {
 export class EphemeralStorageError extends Error {
 	constructor(what: string) {
 		super(
-			`${what} needs durable storage: pass \`storage\` (FileStorage, or your ` +
-				"wallet's own) to BeignetClient, or set `allowEphemeralStorage: true` " +
-				'to accept that a crash forgets in-flight records'
+			`${what} needs durable storage. Pass FileStorage or your wallet's own storage. ` +
+				'For temporary records, explicitly pass MemoryStorage or set ' +
+				'`allowEphemeralStorage: true` on BeignetClient.'
 		);
 		this.name = 'EphemeralStorageError';
 	}

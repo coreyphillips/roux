@@ -13,6 +13,7 @@ import { ClnWallet } from './direct-funding/cln-wallet';
 import { ClnPayer } from './swaps/cln-payer';
 import { ClnFunder } from './swaps/cln-funder';
 import { IHttpEndpoint } from './link/http';
+import type { IPeerLink } from './link/types';
 import { RouxLog, RouxNetwork } from './types';
 
 export { ClnPeerLink } from './link/cln-link';
@@ -34,6 +35,11 @@ export interface IClnClientOptions
 		IBeignetClientOptions,
 		'storage' | 'allowEphemeralStorage' | 'jit' | 'sender' | 'log'
 	> {
+	/**
+	 * Replace the node's peer link for all protocols. A standalone link is
+	 * suitable for swaps. JIT channel delivery requires the receiving node's identity.
+	 */
+	link?: IPeerLink;
 	host: string;
 	/** clnrest port (default 3010). */
 	port?: number;
@@ -67,9 +73,13 @@ export function createClnClient(options: IClnClientOptions): BeignetClient {
 		rejectUnauthorized: options.rejectUnauthorized,
 		log
 	};
+	const nodeLink = new ClnPeerLink(rest);
 	return new BeignetClient({
 		network: options.network,
-		link: new ClnPeerLink(rest),
+		link: options.link ?? nodeLink,
+		lightningNodeIdHex: options.link
+			? (): Promise<string> => nodeLink.readNodeId()
+			: undefined,
 		wallet: new ClnWallet({
 			...rest,
 			network: options.network,

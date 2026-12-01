@@ -51,7 +51,6 @@ async function startLsp(
 		enableNetworking: true,
 		jitReceive: { enabled: true, ...jit }
 	});
-	lsp.on('error', () => {});
 	lsp.on('node:error', () => {});
 	const port = await freePort();
 	await lsp.listen(port, '127.0.0.1');

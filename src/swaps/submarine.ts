@@ -47,6 +47,7 @@ import { feeForRate, bumpedFeeRate, replacementFloor } from './fees';
 import {
 	assertNativeSegwit,
 	isClaimWitness,
+	submarineCltvProblem,
 	verifyFundingOutput
 } from './verify';
 import {
@@ -57,14 +58,14 @@ import {
 	ISwapClientPolicy,
 	ISwapFunder,
 	ISwapInvoiceStatus,
-	ISwapLightningPayer,
+	ISwapInvoiceSource,
 	SwapError,
 	isTerminalSubmarineSwapState
 } from './types';
 
 export interface ISubmarineSwapDeps {
 	link: IPeerLink;
-	payer: ISwapLightningPayer;
+	payer: ISwapInvoiceSource;
 	funder?: ISwapFunder;
 	chain: ISwapChain;
 	store: SubmarineSwapStore;
@@ -95,6 +96,7 @@ export class SubmarineSwap {
 	private rec: ISubmarineSwapRecord;
 	private lastStatusPollAt = 0;
 	private stopped = false;
+	private stopGeneration = 0;
 	private running: Promise<ISubmarineSwapRecord> | null = null;
 	private ticking: Promise<void> | null = null;
 	private funding: Promise<string> | null = null;
@@ -109,7 +111,7 @@ export class SubmarineSwap {
 	}
 
 	record(): Readonly<ISubmarineSwapRecord> {
-		return { ...this.rec };
+		return structuredClone(this.rec);
 	}
 
 	get swapIdHex(): string {
@@ -122,7 +124,7 @@ export class SubmarineSwap {
 
 	private persist(patch: Partial<ISubmarineSwapRecord>): void {
 		const from = this.rec.state;
-		this.rec = this.deps.store.upsert({ ...this.rec, ...patch });
+		this.rec = this.deps.store.update(this.rec, patch);
 		if (this.rec.state !== from && this.deps.notify) {
 			try {
 				this.deps.notify({
@@ -161,8 +163,10 @@ export class SubmarineSwap {
 					this.rec.funding.vout
 			  )
 			: null;
+		const refund = this.rec.refund;
 		const latest =
-			this.rec.refund?.attempts[this.rec.refund.attempts.length - 1];
+			refund?.attempts.find((a) => a.txidHex === refund.confirmedTxidHex) ??
+			refund?.attempts[refund.attempts.length - 1];
 		return {
 			record: this.record(),
 			height,
@@ -201,6 +205,17 @@ export class SubmarineSwap {
 		force?: boolean;
 		feeRateSatPerVb?: number;
 	}): Promise<string> {
+		const generation = this.stopGeneration;
+		const previousAttemptAt = this.rec.fundingAttempt?.requestedAt;
+		if (
+			opts.feeRateSatPerVb !== undefined &&
+			(!Number.isFinite(opts.feeRateSatPerVb) || opts.feeRateSatPerVb <= 0)
+		) {
+			throw new SwapError(
+				'funding fee rate must be finite and positive',
+				'fee'
+			);
+		}
 		const funder = this.deps.funder;
 		if (!funder) {
 			throw new SwapError(
@@ -228,23 +243,45 @@ export class SubmarineSwap {
 				'already_funded'
 			);
 		}
+		const invoice = await this.lookupInvoice();
 		const tip = await this.deps.chain.currentHeight();
-		if (tip >= this.rec.refundHeight - this.deps.policy.claimSafetyBlocks) {
+		if (Date.now() >= this.rec.providerExpiresAt * 1000) {
+			throw new SwapError('the provider funding window has closed', 'deadline');
+		}
+		const window = submarineCltvProblem({
+			currentHeight: tip,
+			refundHeight: this.rec.refundHeight,
+			fundingConfirmations: this.rec.providerFundingConfirmations,
+			invoiceMinFinalCltv: this.rec.invoiceFinalCltv,
+			policy: this.deps.policy
+		});
+		if (window) throw new SwapError(`too late to fund: ${window}`, 'deadline');
+		if (invoice.state !== 'open' || invoiceHoldsHtlc(invoice)) {
 			throw new SwapError(
-				`too late to fund: tip ${tip}, refund height ${this.rec.refundHeight}`,
-				'deadline'
+				`invoice is ${invoice.state}. Funding requires an open invoice without in-flight HTLCs`,
+				'invoice'
 			);
 		}
-		const invoice = await this.lookupInvoice();
-		if (invoice.state !== 'open') {
+		if (generation !== this.stopGeneration) {
+			throw new SwapError('swap stopped during funding preparation', 'state');
+		}
+		const latest = this.deps.store.get(this.swapIdHex) ?? this.rec;
+		if (
+			latest.state !== 'CREATED' ||
+			latest.funding ||
+			latest.fundingAttempt?.requestedAt !== previousAttemptAt
+		) {
 			throw new SwapError(
-				`invoice is ${invoice.state}; only an open invoice is funded`,
-				'invoice'
+				'another handle already requested or recorded funding',
+				'already_funded'
 			);
 		}
 		const label = `roux-swap-${this.rec.swapIdHex}`;
 		this.persist({
-			fundingAttempt: { requestedAt: Date.now(), label }
+			fundingAttempt: {
+				requestedAt: Math.max(Date.now(), (previousAttemptAt ?? 0) + 1),
+				label
+			}
 		});
 		this.deps.log('swap_funding_requested', {
 			swapId: this.rec.swapIdHex,
@@ -260,9 +297,7 @@ export class SubmarineSwap {
 			);
 		} catch (err) {
 			const error = err instanceof Error ? err.message : String(err);
-			this.persist({
-				fundingAttempt: { ...this.rec.fundingAttempt!, error }
-			});
+			this.persist({ fundingAttempt: { ...this.rec.fundingAttempt!, error } });
 			this.deps.log('swap_funding_call_failed', {
 				swapId: this.rec.swapIdHex,
 				error
@@ -272,7 +307,13 @@ export class SubmarineSwap {
 		this.persist({
 			fundingAttempt: { ...this.rec.fundingAttempt!, txidHex: sent.txidHex }
 		});
-		await this.adoptFunding(sent.txidHex, sent.vout, 'funder', sent.rawHex);
+		if (
+			generation === this.stopGeneration &&
+			!this.rec.funding &&
+			!isTerminalSubmarineSwapState(this.rec.state)
+		) {
+			await this.adoptFunding(sent.txidHex, sent.vout, 'funder', sent.rawHex);
+		}
 		return sent.txidHex;
 	}
 
@@ -332,7 +373,11 @@ export class SubmarineSwap {
 		rawHint?: string
 	): Promise<void> {
 		const outputScript = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
-		let raw = await this.deps.chain.getTransaction(txidHex);
+		let output =
+			vout === undefined
+				? undefined
+				: await this.deps.chain.getOutput(txidHex, vout);
+		let raw = await this.deps.chain.getTransaction(txidHex, output?.height);
 		if (!raw && rawHint) {
 			try {
 				const hinted = bitcoin.Transaction.fromHex(rawHint);
@@ -359,7 +404,8 @@ export class SubmarineSwap {
 			});
 			return;
 		}
-		const output = await this.deps.chain.getOutput(txidHex, index);
+		if (output === undefined)
+			output = await this.deps.chain.getOutput(txidHex, index);
 		const verdict = verifyFundingOutput({
 			txidHex,
 			tx,
@@ -377,6 +423,8 @@ export class SubmarineSwap {
 			return;
 		}
 		const tip = await this.deps.chain.currentHeight();
+		if (this.rec.funding || isTerminalSubmarineSwapState(this.rec.state))
+			return;
 		this.persist({
 			state: this.rec.state === 'CREATED' ? 'FUNDING' : this.rec.state,
 			funding: {
@@ -485,7 +533,7 @@ export class SubmarineSwap {
 					(invoice.state === 'expired' || invoice.state === 'cancelled'));
 			// A funding request whose reply was lost keeps the swap open: the
 			// coins may be on chain, and only the operator can say.
-			if (closed && !this.rec.fundingAttempt) {
+			if (closed && !this.rec.fundingAttempt && !this.funding) {
 				this.persist({ state: 'CANCELLED' });
 				this.deps.log('swap_cancelled', {
 					swapId: this.rec.swapIdHex,
@@ -555,18 +603,21 @@ export class SubmarineSwap {
 			await this.adoptFunding(attempt.txidHex, undefined, 'funder');
 			if (this.rec.funding) return;
 		}
-		if (attempt && !attempt.txidHex && this.deps.funder?.findFunding) {
+		if (attempt && this.deps.funder?.findFunding) {
 			try {
 				const found = await this.deps.funder.findFunding(
 					this.rec.htlcAddress,
 					attempt.label
 				);
 				if (found) {
-					this.persist({
-						fundingAttempt: { ...attempt, txidHex: found.txidHex }
-					});
 					await this.adoptFunding(found.txidHex, found.vout, 'funder');
-					if (this.rec.funding) return;
+					if (this.rec.funding) {
+						if (found.txidHex !== this.rec.fundingAttempt?.txidHex)
+							this.persist({
+								fundingAttempt: { ...attempt, txidHex: found.txidHex }
+							});
+						return;
+					}
 				}
 			} catch (err) {
 				this.deps.log('swap_funding_lookup_failed', {
@@ -647,6 +698,7 @@ export class SubmarineSwap {
 			(this.rec.refund?.attempts ?? []).map((a) => [a.txidHex, a] as const)
 		);
 		let spender: string | null = null;
+		let heightHint: number | undefined;
 		if (this.deps.chain.findSpender) {
 			spender = await this.deps.chain.findSpender(
 				funding.txidHex,
@@ -668,10 +720,12 @@ export class SubmarineSwap {
 		}
 		if (!spender) {
 			const status = await this.pollStatus();
-			if (status?.resolutionTxid)
+			if (status?.found && status.resolutionTxid) {
 				spender = status.resolutionTxid.toString('hex');
+				heightHint = status.resolutionHeight;
+			}
 		}
-		if (!spender && ours.size > 0) {
+		if (!spender) {
 			const fundingKnown = await this.deps.chain.getTransaction(
 				funding.txidHex,
 				funding.confirmedHeight
@@ -704,54 +758,61 @@ export class SubmarineSwap {
 			return;
 		}
 		if (spender) {
-			const raw = await this.deps.chain.getTransaction(spender);
-			if (raw) {
-				const tx = bitcoin.Transaction.fromBuffer(raw);
-				const script = swaps.buildSwapHtlc(this.htlc()).witnessScript;
-				const input = tx.ins.find(
-					(i) =>
-						Buffer.from(i.hash).reverse().toString('hex') === funding.txidHex &&
-						i.index === funding.vout
+			const raw = await this.deps.chain.getTransaction(spender, heightHint);
+			if (!raw) return;
+			const tx = bitcoin.Transaction.fromBuffer(raw);
+			const script = swaps.buildSwapHtlc(this.htlc()).witnessScript;
+			const input = tx.ins.find(
+				(i) =>
+					Buffer.from(i.hash).reverse().toString('hex') === funding.txidHex &&
+					i.index === funding.vout
+			);
+			if (!input || tx.getId() !== spender) return;
+			if (isClaimWitness(input.witness, script)) {
+				const fundingRaw = await this.deps.chain.getTransaction(
+					funding.txidHex,
+					funding.confirmedHeight
 				);
-				if (input && isClaimWitness(input.witness, script)) {
-					const fundingRaw = await this.deps.chain.getTransaction(
-						funding.txidHex,
-						funding.confirmedHeight
-					);
-					const preimage = fundingRaw
-						? swaps.extractSwapPreimage(tx, {
-								htlc: this.htlc(),
-								fundingTransaction: bitcoin.Transaction.fromBuffer(fundingRaw),
-								outputIndex: funding.vout
-						  })
-						: input.witness[1];
-					const invoiceSettled = this.rec.invoice?.state === 'settled';
-					this.persist({
-						state: 'SETTLED',
-						settledBy: this.rec.settledBy ?? 'chain',
-						resolution: { kind: 'claim', txidHex: spender },
-						invoice: {
-							...(this.rec.invoice ?? {
-								state: 'unknown',
-								checkedAt: Date.now()
-							}),
-							preimageHex:
-								this.rec.invoice?.preimageHex ?? preimage?.toString('hex')
-						}
-					});
-					this.deps.log(
-						invoiceSettled
-							? 'swap_claimed_by_provider'
-							: 'swap_preimage_on_chain_invoice_unpaid',
-						{
-							swapId: this.rec.swapIdHex,
-							txid: spender,
-							level: invoiceSettled ? 'info' : 'error'
-						}
-					);
+				const preimage = fundingRaw
+					? swaps.extractSwapPreimage(tx, {
+							htlc: this.htlc(),
+							fundingTransaction: bitcoin.Transaction.fromBuffer(fundingRaw),
+							outputIndex: funding.vout
+					  })
+					: input.witness[1];
+				if (
+					!preimage ||
+					!bitcoin.crypto.sha256(preimage).equals(this.paymentHash())
+				)
 					return;
-				}
+				const invoiceSettled = this.rec.invoice?.state === 'settled';
+				this.persist({
+					state: 'SETTLED',
+					settledBy: this.rec.settledBy ?? 'chain',
+					resolution: { kind: 'claim', txidHex: spender },
+					invoice: {
+						...(this.rec.invoice ?? {
+							state: 'unknown',
+							checkedAt: Date.now()
+						}),
+						preimageHex:
+							this.rec.invoice?.preimageHex ?? preimage?.toString('hex')
+					}
+				});
+				this.deps.log(
+					invoiceSettled
+						? 'swap_claimed_by_provider'
+						: 'swap_preimage_on_chain_invoice_unpaid',
+					{
+						swapId: this.rec.swapIdHex,
+						txid: spender,
+						level: invoiceSettled ? 'info' : 'error'
+					}
+				);
+				return;
 			}
+			if (((await this.deps.chain.confirmations(spender, heightHint)) ?? 0) < 1)
+				return;
 			this.persist({
 				state: 'CANCELLED',
 				resolution: { kind: 'other', txidHex: spender }
@@ -979,7 +1040,8 @@ export class SubmarineSwap {
 		}
 		// The output may have gone to the provider's claim meanwhile; our own
 		// unconfirmed refund spending it is not a resolution yet.
-		const funding = this.rec.funding!;
+		const funding = this.rec.funding;
+		if (!funding) return;
 		const output = await this.deps.chain.getOutput(
 			funding.txidHex,
 			funding.vout
@@ -1085,6 +1147,7 @@ export class SubmarineSwap {
 	 */
 	run(opts: { fund?: boolean } = {}): Promise<ISubmarineSwapRecord> {
 		if (this.running) return this.running;
+		this.stopped = false;
 		this.running = (async (): Promise<ISubmarineSwapRecord> => {
 			if (
 				this.rec.state === 'CREATED' &&
@@ -1093,14 +1156,12 @@ export class SubmarineSwap {
 				this.deps.funder &&
 				opts.fund !== false
 			) {
-				try {
-					await this.fund();
-				} catch (err) {
+				void this.fund().catch((err) => {
 					this.deps.log('swap_fund_failed', {
 						swapId: this.rec.swapIdHex,
 						error: err instanceof Error ? err.message : String(err)
 					});
-				}
+				});
 			}
 			while (!this.stopped && !isTerminalSubmarineSwapState(this.rec.state)) {
 				try {
@@ -1111,10 +1172,9 @@ export class SubmarineSwap {
 						error: String(err)
 					});
 				}
-				if (isTerminalSubmarineSwapState(this.rec.state)) break;
+				if (this.stopped || isTerminalSubmarineSwapState(this.rec.state)) break;
 				await new Promise<void>((resolve) => {
 					const t = setTimeout(resolve, this.deps.policy.chainPollMs);
-					t.unref?.();
 					this.wake = (): void => {
 						clearTimeout(t);
 						resolve();
@@ -1122,7 +1182,10 @@ export class SubmarineSwap {
 				});
 			}
 			return this.record();
-		})();
+		})().finally(() => {
+			this.running = null;
+			this.wake = null;
+		});
 		return this.running;
 	}
 
@@ -1139,8 +1202,10 @@ export class SubmarineSwap {
 	 */
 	async stop(): Promise<void> {
 		this.stopped = true;
+		this.stopGeneration++;
 		this.wake?.();
 		if (this.ticking) await this.ticking.catch(() => undefined);
+		if (this.refunding) await this.refunding.catch(() => undefined);
 		// A funding call in flight is not awaited: the attempt is persisted,
 		// and a wallet that never answers must not hold shutdown hostage;
 		// resume() finds the funding or reports it unknown.

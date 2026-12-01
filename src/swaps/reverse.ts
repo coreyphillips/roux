@@ -79,6 +79,7 @@ export class ReverseSwap {
 	private running: Promise<IReverseSwapRecord> | null = null;
 	private ticking: Promise<void> | null = null;
 	private paying: Promise<ISwapPaymentStatus> | null = null;
+	private claiming: Promise<string> | null = null;
 
 	constructor(
 		record: IReverseSwapRecord,
@@ -88,7 +89,7 @@ export class ReverseSwap {
 	}
 
 	record(): Readonly<IReverseSwapRecord> {
-		return { ...this.rec };
+		return structuredClone(this.rec);
 	}
 
 	get swapIdHex(): string {
@@ -101,7 +102,7 @@ export class ReverseSwap {
 
 	private persist(patch: Partial<IReverseSwapRecord>): void {
 		const from = this.rec.state;
-		this.rec = this.deps.store.upsert({ ...this.rec, ...patch });
+		this.rec = this.deps.store.update(this.rec, patch);
 		if (this.rec.state !== from && this.deps.notify) {
 			try {
 				this.deps.notify({
@@ -136,14 +137,20 @@ export class ReverseSwap {
 					this.rec.funding.vout
 			  )
 			: null;
-		const latest = this.rec.claim?.attempts[this.rec.claim.attempts.length - 1];
+		const claim = this.rec.claim;
+		const latest =
+			claim?.attempts.find((a) => a.txidHex === claim.confirmedTxidHex) ??
+			claim?.attempts[claim.attempts.length - 1];
 		return {
 			record: this.record(),
 			height,
 			blocksToRefund: this.rec.refundHeight - height,
 			fundingConfirmations: funding ? funding.confirmations : null,
 			claimConfirmations: latest
-				? await this.deps.chain.confirmations(latest.txidHex)
+				? await this.deps.chain.confirmations(
+						latest.txidHex,
+						latest.broadcastHeight
+				  )
 				: null
 		};
 	}
@@ -161,6 +168,15 @@ export class ReverseSwap {
 		if (this.rec.payment?.external) {
 			throw new SwapError('this swap is paid externally', 'state');
 		}
+		if (Date.now() >= this.rec.invoiceExpiresAt * 1000) {
+			throw new SwapError('the swap invoice has expired', 'deadline');
+		}
+		if (
+			opts.maxFeeSat !== undefined &&
+			(typeof opts.maxFeeSat !== 'bigint' || opts.maxFeeSat < 0n)
+		) {
+			throw new SwapError('maxFeeSat must be a non-negative bigint', 'fee');
+		}
 		const invoiceSat = BigInt(this.rec.invoiceAmountMsat) / 1000n;
 		const ppmFee =
 			(invoiceSat * BigInt(this.deps.policy.maxLightningFeePpm)) / 1_000_000n;
@@ -174,6 +190,8 @@ export class ReverseSwap {
 				state: 'PAYING',
 				payment: { startedAt: Date.now(), status: 'pending' }
 			});
+			// A synchronous state listener may already have started the payment.
+			if (this.paying) return this.paying;
 		}
 		this.deps.log('swap_paying', {
 			swapId: this.rec.swapIdHex,
@@ -364,24 +382,12 @@ export class ReverseSwap {
 
 	private async discoverFunding(tip: number): Promise<void> {
 		const outputScript = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
-		const candidates: Array<{
-			txidHex: string;
-			vout: number;
-			rawHint?: Buffer;
-			height?: number;
-		}> = [];
 		const status = await this.pollStatus();
 		if (
 			status?.found &&
 			status.fundingTxid !== undefined &&
 			status.fundingVout !== undefined
 		) {
-			candidates.push({
-				txidHex: status.fundingTxid.toString('hex'),
-				vout: status.fundingVout,
-				rawHint: status.fundingTx,
-				height: status.fundingHeight
-			});
 			if (status.resolutionTxid && !this.rec.resolution) {
 				// The provider says it is resolved; the chain check below decides.
 				this.deps.log('swap_provider_reports_resolution', {
@@ -389,59 +395,81 @@ export class ReverseSwap {
 					kind: status.resolutionKind
 				});
 			}
+			if (
+				await this.adoptFunding(tip, outputScript, {
+					txidHex: status.fundingTxid.toString('hex'),
+					vout: status.fundingVout,
+					rawHint: status.fundingTx,
+					height: status.fundingHeight
+				})
+			)
+				return;
 		}
-		if (candidates.length === 0 && this.deps.chain.findOutputs) {
-			for (const c of await this.deps.chain.findOutputs(outputScript)) {
-				candidates.push({ txidHex: c.txidHex, vout: c.vout, height: c.height });
+		if (this.deps.chain.findOutputs) {
+			for (const candidate of await this.deps.chain.findOutputs(outputScript)) {
+				if (
+					candidate.txidHex === status?.fundingTxid?.toString('hex') &&
+					candidate.vout === status.fundingVout
+				)
+					continue;
+				if (await this.adoptFunding(tip, outputScript, candidate)) return;
 			}
 		}
-		for (const c of candidates) {
-			let raw = await this.deps.chain.getTransaction(c.txidHex, c.height);
-			if (!raw && c.rawHint) {
-				// The provider's bytes, bound to the txid it named: still checked
-				// against the chain's own view of the outpoint below.
-				try {
-					if (bitcoin.Transaction.fromBuffer(c.rawHint).getId() === c.txidHex)
-						raw = c.rawHint;
-				} catch {
-					/* not a transaction */
-				}
+	}
+
+	private async adoptFunding(
+		tip: number,
+		outputScript: Buffer,
+		c: { txidHex: string; vout: number; rawHint?: Buffer; height?: number }
+	): Promise<boolean> {
+		const output = await this.deps.chain.getOutput(c.txidHex, c.vout);
+		let raw = await this.deps.chain.getTransaction(
+			c.txidHex,
+			output?.height ?? c.height
+		);
+		if (!raw && c.rawHint) {
+			// The provider's bytes, bound to the txid it named: still checked
+			// against the chain's own view of the outpoint below.
+			try {
+				if (bitcoin.Transaction.fromBuffer(c.rawHint).getId() === c.txidHex)
+					raw = c.rawHint;
+			} catch {
+				/* not a transaction */
 			}
-			if (!raw) continue;
-			const output = await this.deps.chain.getOutput(c.txidHex, c.vout);
-			const verdict = verifyFundingOutput({
-				txidHex: c.txidHex,
-				tx: bitcoin.Transaction.fromBuffer(raw),
-				vout: c.vout,
-				outputScript,
-				onchainAmountSat: BigInt(this.rec.onchainAmountSat),
-				output
-			});
-			if (!verdict.ok) {
-				this.deps.log('swap_funding_rejected', {
-					swapId: this.rec.swapIdHex,
-					txid: c.txidHex,
-					reason: verdict.reason
-				});
-				continue;
-			}
-			this.persist({
-				funding: {
-					txidHex: c.txidHex,
-					vout: c.vout,
-					valueSat: verdict.valueSat.toString(),
-					firstSeenHeight: tip,
-					confirmedHeight: verdict.height > 0 ? verdict.height : undefined
-				}
-			});
-			this.deps.log('swap_funding_seen', {
+		}
+		if (!raw) return false;
+		const verdict = verifyFundingOutput({
+			txidHex: c.txidHex,
+			tx: bitcoin.Transaction.fromBuffer(raw),
+			vout: c.vout,
+			outputScript,
+			onchainAmountSat: BigInt(this.rec.onchainAmountSat),
+			output
+		});
+		if (!verdict.ok) {
+			this.deps.log('swap_funding_rejected', {
 				swapId: this.rec.swapIdHex,
 				txid: c.txidHex,
-				vout: c.vout,
-				confirmations: verdict.confirmations
+				reason: verdict.reason
 			});
-			return;
+			return false;
 		}
+		this.persist({
+			funding: {
+				txidHex: c.txidHex,
+				vout: c.vout,
+				valueSat: verdict.valueSat.toString(),
+				firstSeenHeight: tip,
+				confirmedHeight: verdict.height > 0 ? verdict.height : undefined
+			}
+		});
+		this.deps.log('swap_funding_seen', {
+			swapId: this.rec.swapIdHex,
+			txid: c.txidHex,
+			vout: c.vout,
+			confirmations: verdict.confirmations
+		});
+		return true;
 	}
 
 	private async checkFunding(tip: number): Promise<void> {
@@ -493,6 +521,7 @@ export class ReverseSwap {
 			(this.rec.claim?.attempts ?? []).map((a) => a.txidHex)
 		);
 		let spender: string | null = null;
+		let heightHint: number | undefined;
 		if (this.deps.chain.findSpender) {
 			spender = await this.deps.chain.findSpender(
 				funding.txidHex,
@@ -514,10 +543,12 @@ export class ReverseSwap {
 		}
 		if (!spender) {
 			const status = await this.pollStatus();
-			if (status?.resolutionTxid)
+			if (status?.found && status.resolutionTxid) {
 				spender = status.resolutionTxid.toString('hex');
+				heightHint = status.resolutionHeight;
+			}
 		}
-		if (!spender && ours.size > 0) {
+		if (!spender) {
 			// Our own claim is out and the output is gone, yet no source can
 			// name the spender. When the funding itself is still known, the
 			// source's scan window may simply not reach the claim's block:
@@ -559,18 +590,19 @@ export class ReverseSwap {
 			return;
 		}
 		if (spender) {
-			const raw = await this.deps.chain.getTransaction(spender);
-			let kind: 'refund' | 'other' = 'other';
-			if (raw) {
-				const tx = bitcoin.Transaction.fromBuffer(raw);
-				const script = swaps.buildSwapHtlc(this.htlc()).witnessScript;
-				const input = tx.ins.find(
-					(i) =>
-						Buffer.from(i.hash).reverse().toString('hex') === funding.txidHex &&
-						i.index === funding.vout
-				);
-				if (input && isRefundWitness(input.witness, script)) kind = 'refund';
-			}
+			const raw = await this.deps.chain.getTransaction(spender, heightHint);
+			if (!raw) return;
+			const tx = bitcoin.Transaction.fromBuffer(raw);
+			const input = tx.ins.find(
+				(i) =>
+					Buffer.from(i.hash).reverse().toString('hex') === funding.txidHex &&
+					i.index === funding.vout
+			);
+			if (!input || tx.getId() !== spender) return;
+			if (((await this.deps.chain.confirmations(spender, heightHint)) ?? 0) < 1)
+				return;
+			const script = swaps.buildSwapHtlc(this.htlc()).witnessScript;
+			const kind = isRefundWitness(input.witness, script) ? 'refund' : 'other';
 			this.persist({
 				state: 'EXPIRED',
 				resolution: { kind, txidHex: spender }
@@ -606,7 +638,15 @@ export class ReverseSwap {
 	 * first claim is refused past the deadline and below the confirmation
 	 * floor, both judged against the chain now, not the stored state.
 	 */
-	async claim(opts: { feeRateSatPerVb?: number } = {}): Promise<string> {
+	claim(opts: { feeRateSatPerVb?: number } = {}): Promise<string> {
+		if (this.claiming) return this.claiming;
+		this.claiming = this.claimOnce(opts).finally(() => {
+			this.claiming = null;
+		});
+		return this.claiming;
+	}
+
+	private async claimOnce(opts: { feeRateSatPerVb?: number }): Promise<string> {
 		if (this.rec.state !== 'FUNDED' && this.rec.state !== 'CLAIM_BROADCAST') {
 			throw new SwapError(`cannot claim a swap in ${this.rec.state}`, 'state');
 		}
@@ -844,6 +884,7 @@ export class ReverseSwap {
 	/** Pay if needed, then loop tick() until the swap is terminal or stop(). */
 	run(payOpts: { maxFeeSat?: bigint } = {}): Promise<IReverseSwapRecord> {
 		if (this.running) return this.running;
+		this.stopped = false;
 		this.running = (async (): Promise<IReverseSwapRecord> => {
 			if (
 				!this.rec.payment?.external &&
@@ -853,8 +894,15 @@ export class ReverseSwap {
 				const known = await this.deps.payer.trackPayment(
 					Buffer.from(this.rec.paymentHashHex, 'hex')
 				);
-				if (known.status === 'unknown') void this.pay(payOpts);
-				else this.recordPayment(known);
+				if (this.stopped) return this.record();
+				if (known.status === 'unknown') {
+					void this.pay(payOpts).catch((error) =>
+						this.deps.log('swap_pay_call_failed', {
+							swapId: this.swapIdHex,
+							error: String(error)
+						})
+					);
+				} else this.adoptPayment(known);
 			}
 			while (!this.stopped && !isTerminalReverseSwapState(this.rec.state)) {
 				try {
@@ -865,10 +913,9 @@ export class ReverseSwap {
 						error: String(err)
 					});
 				}
-				if (isTerminalReverseSwapState(this.rec.state)) break;
+				if (this.stopped || isTerminalReverseSwapState(this.rec.state)) break;
 				await new Promise<void>((resolve) => {
 					const t = setTimeout(resolve, this.deps.policy.chainPollMs);
-					t.unref?.();
 					this.wake = (): void => {
 						clearTimeout(t);
 						resolve();
@@ -876,9 +923,12 @@ export class ReverseSwap {
 				});
 			}
 			// The claim may have settled the payment after the last track.
-			await this.refreshPayment();
+			if (!this.stopped) await this.refreshPayment();
 			return this.record();
-		})();
+		})().finally(() => {
+			this.running = null;
+			this.wake = null;
+		});
 		return this.running;
 	}
 
@@ -901,6 +951,7 @@ export class ReverseSwap {
 		this.stopped = true;
 		this.wake?.();
 		if (this.ticking) await this.ticking.catch(() => undefined);
+		if (this.claiming) await this.claiming.catch(() => undefined);
 		if (this.running) await this.running.catch(() => undefined);
 	}
 }

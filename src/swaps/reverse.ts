@@ -120,7 +120,8 @@ export class ReverseSwap {
 	}
 
 	private persist(patch: Partial<IReverseSwapRecord>): void {
-		const from = this.rec.state;
+		const previous = this.rec;
+		const from = previous.state;
 		const seen = this.rec.payment?.fundingSeen;
 		// Once a deposit was seen, losing the outpoint to a reorg must
 		// never make an external invoice look payable again.
@@ -138,7 +139,14 @@ export class ReverseSwap {
 		this.rec = this.deps.store.update(this.rec, patch);
 		if (
 			this.deps.notify &&
-			(this.rec.state !== from || this.rec.payment?.fundingSeen !== seen)
+			(this.rec.state !== from ||
+				this.rec.payment?.fundingSeen !== seen ||
+				(this.rec.payment?.external &&
+					(previous.funding?.confirmedHeight !==
+						this.rec.funding?.confirmedHeight ||
+						previous.claim?.attempts.at(-1)?.broadcastAt !==
+							this.rec.claim?.attempts.at(-1)?.broadcastAt ||
+						previous.lastError !== this.rec.lastError)))
 		) {
 			try {
 				this.deps.notify({
@@ -650,8 +658,9 @@ export class ReverseSwap {
 			await this.classifyMissingFunding(tip);
 			return;
 		}
-		if (output.height > 0 && funding.confirmedHeight !== output.height) {
-			this.persist({ funding: { ...funding, confirmedHeight: output.height } });
+		const confirmedHeight = output.height > 0 ? output.height : undefined;
+		if (funding.confirmedHeight !== confirmedHeight) {
+			this.persist({ funding: { ...funding, confirmedHeight } });
 		}
 		const floor = this.deps.policy.minFundingConfirmations;
 		if (this.rec.state === 'PAYING' && output.confirmations >= floor) {
@@ -669,10 +678,7 @@ export class ReverseSwap {
 			// A stored FUNDED is history: the funding is back in the mempool
 			// (a reorg, or a resumed record judged by an earlier chain) and
 			// nothing has been disclosed yet, so the floor applies again.
-			this.persist({
-				state: 'PAYING',
-				funding: { ...funding, confirmedHeight: undefined }
-			});
+			this.persist({ state: 'PAYING' });
 			this.deps.log('swap_funding_demoted', {
 				swapId: this.rec.swapIdHex,
 				confirmations: output.confirmations,
@@ -746,7 +752,11 @@ export class ReverseSwap {
 			if (confs >= 1) {
 				this.persist({
 					state: 'CLAIMED',
-					claim: { ...this.rec.claim!, confirmedTxidHex: spender },
+					claim: {
+						...this.rec.claim!,
+						confirmedTxidHex: spender,
+						confirmedHeight: tip - confs + 1
+					},
 					resolution: { kind: 'claim', txidHex: spender }
 				});
 				this.deps.log('swap_claimed', {
@@ -1080,12 +1090,18 @@ export class ReverseSwap {
 
 	private async followClaim(tip: number): Promise<void> {
 		const attempts = this.rec.claim?.attempts ?? [];
+		let latestSeen = false;
 		for (const a of attempts) {
 			const confs = await this.deps.chain.confirmations(
 				a.txidHex,
 				a.broadcastHeight
 			);
-			if (confs === 0 && a.broadcastAt === undefined) {
+			latestSeen = confs !== null;
+			if (
+				confs === 0 &&
+				(a.broadcastAt === undefined ||
+					(a === attempts.at(-1) && this.rec.lastError))
+			) {
 				// A node accepted our transaction even though its broadcast reply was lost.
 				this.markBroadcast(a.txidHex, tip);
 			}
@@ -1130,7 +1146,8 @@ export class ReverseSwap {
 			await this.bumpClaim(tip);
 			return;
 		}
-		await this.broadcastLatest(tip);
+		// Retry dropped transactions, while leaving accepted ones alone.
+		if (!latestSeen) await this.broadcastLatest(tip);
 	}
 
 	/** Replace the unconfirmed claim with one paying more (BIP 125). */

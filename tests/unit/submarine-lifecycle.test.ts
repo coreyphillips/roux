@@ -365,6 +365,30 @@ describe('SubmarineSwap lifecycle', function () {
 		expect(s.logs).to.include('swap_refunded');
 	});
 
+	it('recovers a lost refund reply, then only relays again on eviction', async function () {
+		const s = scene();
+		const swap = await confirmed(s);
+		s.chain.height = swap.record().refundHeight;
+		const broadcast = s.chain.broadcast.bind(s.chain);
+		s.chain.broadcast = async (rawHex): Promise<string> => {
+			await broadcast(rawHex);
+			throw new Error('lost reply');
+		};
+		await swap.tick();
+		s.chain.broadcast = broadcast;
+		const refund = swap.record().refund!.attempts[0].txidHex;
+		await swap.tick();
+		expect(swap.record().refund!.attempts[0].broadcastAt).to.be.a('number');
+		expect(swap.record().lastError).to.equal(undefined);
+		expect(s.chain.broadcasts).to.deep.equal([refund]);
+		s.chain.evict(refund);
+		await swap.tick();
+		expect(s.chain.broadcasts).to.deep.equal([refund, refund]);
+		s.chain.mine(1);
+		await swap.tick();
+		expect(swap.record().refund?.confirmedHeight).to.equal(s.chain.height);
+	});
+
 	it('setRefundDestination redirects a future refund, and is refused once an attempt exists', async function () {
 		const s = scene();
 		const swap = await confirmed(s);

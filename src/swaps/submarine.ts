@@ -185,7 +185,13 @@ export class SubmarineSwap {
 		// deposit instructions immediately.
 		const depositChanged =
 			previous.externalDepositSeen !== this.rec.externalDepositSeen ||
-			previous.shortDeposit?.txidHex !== this.rec.shortDeposit?.txidHex;
+			previous.shortDeposit?.txidHex !== this.rec.shortDeposit?.txidHex ||
+			(this.rec.invoiceSource === 'external' &&
+				(previous.funding?.confirmedHeight !==
+					this.rec.funding?.confirmedHeight ||
+					previous.refund?.attempts.at(-1)?.broadcastAt !==
+						this.rec.refund?.attempts.at(-1)?.broadcastAt ||
+					previous.lastError !== this.rec.lastError));
 		if ((this.rec.state !== from || depositChanged) && this.deps.notify) {
 			try {
 				this.deps.notify({
@@ -842,12 +848,13 @@ export class SubmarineSwap {
 			funding.vout
 		);
 		if (!output) {
-			await this.classifyMissingFunding();
+			await this.classifyMissingFunding(tip);
 			return;
 		}
 		if (!this.rec.funding) return;
-		if (output.height > 0 && funding.confirmedHeight !== output.height) {
-			this.persist({ funding: { ...funding, confirmedHeight: output.height } });
+		const confirmedHeight = output.height > 0 ? output.height : undefined;
+		if (funding.confirmedHeight !== confirmedHeight) {
+			this.persist({ funding: { ...funding, confirmedHeight } });
 		}
 		const depth = this.rec.providerFundingConfirmations;
 		if (this.rec.state === 'FUNDING' && output.confirmations >= depth) {
@@ -862,10 +869,7 @@ export class SubmarineSwap {
 			!this.rec.refund &&
 			output.confirmations < depth
 		) {
-			this.persist({
-				state: 'FUNDING',
-				funding: { ...funding, confirmedHeight: undefined }
-			});
+			this.persist({ state: 'FUNDING' });
 			this.deps.log('swap_funding_demoted', {
 				swapId: this.rec.swapIdHex,
 				confirmations: output.confirmations,
@@ -880,7 +884,7 @@ export class SubmarineSwap {
 	 * about to be); anything else is a resolution we cannot name; no
 	 * spender at all with the funding unknown to the source is a reorg.
 	 */
-	private async classifyMissingFunding(): Promise<void> {
+	private async classifyMissingFunding(tip: number): Promise<void> {
 		const funding = deposit(this.rec)!;
 		const outputScript = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
 		const ours = new Map(
@@ -936,7 +940,11 @@ export class SubmarineSwap {
 			if (confs >= this.deps.policy.refundConfirmations) {
 				this.persist({
 					state: 'REFUNDED',
-					refund: { ...this.rec.refund!, confirmedTxidHex: spender },
+					refund: {
+						...this.rec.refund!,
+						confirmedTxidHex: spender,
+						confirmedHeight: tip - confs + 1
+					},
 					resolution: { kind: 'refund', txidHex: spender }
 				});
 				this.deps.log('swap_refunded', {
@@ -1243,20 +1251,25 @@ export class SubmarineSwap {
 		}
 	}
 
+	private markBroadcast(tip: number): void {
+		const attempts = this.rec.refund!.attempts;
+		const updated = attempts.map((a, i) =>
+			i === attempts.length - 1 && a.broadcastAt === undefined
+				? { ...a, broadcastAt: Date.now(), broadcastHeight: tip }
+				: a
+		);
+		this.persist({
+			refund: { ...this.rec.refund!, attempts: updated },
+			lastError: undefined
+		});
+	}
+
 	private async broadcastLatest(tip: number): Promise<void> {
 		const attempts = this.rec.refund!.attempts;
 		const latest = attempts[attempts.length - 1];
 		try {
 			await this.deps.chain.broadcast(latest.rawHex);
-			const updated = attempts.map((a, i) =>
-				i === attempts.length - 1 && a.broadcastAt === undefined
-					? { ...a, broadcastAt: Date.now(), broadcastHeight: tip }
-					: a
-			);
-			this.persist({
-				refund: { ...this.rec.refund!, attempts: updated },
-				lastError: undefined
-			});
+			this.markBroadcast(tip);
 			this.deps.log('swap_refund_broadcast', {
 				swapId: this.rec.swapIdHex,
 				txid: latest.txidHex,
@@ -1275,11 +1288,13 @@ export class SubmarineSwap {
 
 	private async followRefund(tip: number): Promise<void> {
 		const attempts = this.rec.refund?.attempts ?? [];
+		let latestSeen = false;
 		for (const a of attempts) {
 			const confs = await this.deps.chain.confirmations(
 				a.txidHex,
 				a.broadcastHeight
 			);
+			latestSeen = confs !== null;
 			if (confs !== null && confs >= this.deps.policy.refundConfirmations) {
 				this.persist({
 					state: 'REFUNDED',
@@ -1307,11 +1322,19 @@ export class SubmarineSwap {
 		);
 		if (!output) {
 			const before = this.rec.state;
-			await this.classifyMissingFunding();
+			await this.classifyMissingFunding(tip);
 			if (this.rec.state !== before || !deposit(this.rec)) return;
 		}
-		const latest = attempts[attempts.length - 1];
+		let latest = attempts.at(-1);
 		if (!latest) return;
+		if (
+			latestSeen &&
+			(latest.broadcastAt === undefined || this.rec.lastError)
+		) {
+			// Recover a lost broadcast acknowledgement from chain evidence.
+			this.markBroadcast(tip);
+			latest = this.rec.refund!.attempts.at(-1)!;
+		}
 		if (latest.broadcastAt === undefined) {
 			await this.broadcastLatest(tip);
 			return;
@@ -1323,7 +1346,8 @@ export class SubmarineSwap {
 			await this.bumpRefund(tip);
 			return;
 		}
-		await this.broadcastLatest(tip);
+		// Retry dropped transactions, while leaving accepted ones alone.
+		if (!latestSeen) await this.broadcastLatest(tip);
 	}
 
 	/** Replace the unconfirmed refund with one paying more (BIP 125). */

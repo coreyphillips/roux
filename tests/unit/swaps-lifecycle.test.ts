@@ -342,6 +342,31 @@ describe('ReverseSwap lifecycle', function () {
 		expect(resumed.state).to.equal('CLAIMED');
 	});
 
+	it('clears partial funding depth on reorg and only resends a dropped claim', async function () {
+		const s = scene({ minFundingConfirmations: 2 });
+		const swap = await started(s);
+		const funding = s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+		await swap.tick();
+		expect(swap.state).to.equal('PAYING');
+		expect(swap.record().funding?.confirmedHeight).to.equal(1000);
+		s.chain.confirm(funding, 0);
+		await swap.tick();
+		expect(swap.record().funding?.confirmedHeight).to.equal(undefined);
+		expect(s.chain.broadcasts).to.be.empty;
+		s.chain.confirm(funding, 1000);
+		s.chain.height = 1001;
+		await swap.tick();
+		const claim = swap.record().claim!.attempts[0].txidHex;
+		await swap.tick();
+		expect(s.chain.broadcasts).to.deep.equal([claim]);
+		s.chain.evict(claim);
+		await swap.tick();
+		expect(s.chain.broadcasts).to.deep.equal([claim, claim]);
+		s.chain.mine(1);
+		await swap.tick();
+		expect(swap.record().claim?.confirmedHeight).to.equal(1002);
+	});
+
 	it('recognizes a broadcast that reached the mempool before its acknowledgement was lost', async function () {
 		const s = scene({}, hostKeys);
 		const swap = await started(s);

@@ -1,6 +1,6 @@
 # Roux
 
-Add Bitcoin swaps to a browser or Node.js application. Roux connects your wallet to a Beignet liquidity provider, verifies the swap contract and follows the payment through settlement, claim or refund. LND and Core Lightning adapters are included.
+Add Bitcoin swaps to a browser or Node.js application. Roux connects to a Beignet liquidity provider, verifies the swap contract and follows the payment through settlement, claim or refund. LND and Core Lightning adapters are included.
 
 | What your user wants | SDK | Runnable examples |
 | --- | --- | --- |
@@ -42,7 +42,17 @@ export async function getQuote(provider, network = 'mainnet') {
 }
 ```
 
-For live swaps, see the [browser wallet integration](https://github.com/coreyphillips/roux-web/blob/main/web/browserEngine.ts). Use HTTPS on a dedicated, trusted origin. Start on regtest.
+### Swap without a connected wallet
+
+[Roux Web](https://coreyphillips.github.io/roux-web/) defaults to external payments in both directions. The [external swap integration](https://github.com/coreyphillips/roux-web/blob/main/web/external.ts) uses a verified `EsploraChain`, a peer link and encrypted storage. No LND or CLN adapter is needed. For browser storage, use `BrowserVault.createExternal({ network, provider, passphrase })` with the provider public key, then use `openExternal` to resume or `restoreExternal(options, backup)` in an empty slot. Other networks, providers and connected wallets have distinct storage. Reuse the vault peer key and the original network and provider on recovery.
+
+* **Lightning to Bitcoin.** Pass `externalPayment: true` and a native SegWit `destinationScript` to `swaps.reverse.create`. The first durable record is already watching for external payment. Monitor with `swap.run()`. Check the invoice and claim deadlines and save the encrypted backup before displaying `swap.record().bolt11`. The external payer may see a pending payment while the browser verifies the provider's funding, signs the claim and broadcasts it. Follow the claim state for completion.
+* **Bitcoin to Lightning.** Pass `externalInvoice: true`, a fresh fixed-amount BOLT 11 `invoice` from the recipient's own wallet, and a native SegWit `refundDestinationScript` to `swaps.submarine.create`. Use `submarineOnchainFor(invoiceSat, feeQuote, 0n)` from the browser entry to solve for a deposit that covers the invoice plus the quoted fee. Set the reviewed fee ceiling for either direction. Save a backup, call `await swap.checkExternalFunding()` and request the exact deposit once, in one output to `swap.record().htlcAddress`. Use `swap.run({ fund: false })` with a chain backend that discovers outputs. Never prompt for payment again after observing a deposit.
+* **Recovery.** Keep the browser open and awake. After reopening, call `swaps.reverse.resume({ run: true })` and `swaps.submarine.resume({ run: true })` and inspect both reports for errors. An external invoice cannot report pending or settled Lightning payments. A matching provider claim shows knowledge of the invoice secret. Check the receiving wallet for actual receipt. Only after the refund height, with the deposit still unspent and the user confirming there is no settled or pending payment, call `swap.refund({ allowUnknownInvoice: true })`. No automatic refund is attempted for external invoices.
+
+### Connect an LND wallet
+
+For integrated payments, see the [browser wallet integration](https://github.com/coreyphillips/roux-web/blob/main/web/browserEngine.ts). Use HTTPS on a dedicated, trusted origin. Start on regtest.
 
 1. Create `EsploraChain(url, network)` and call `verifyNetwork()`. The adapter checks transaction bytes and outpoints. You trust the selected Esplora server for chain membership and confirmation depth.
 2. Create `BrowserLndWallet({ url, network, macaroonHex })` and call `connect()` to verify the network and obtain the Lightning node ID. Both APIs must permit your exact origin via CORS. Send a narrowly scoped macaroon only to your own trusted node.

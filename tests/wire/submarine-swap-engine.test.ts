@@ -12,10 +12,54 @@ import { expect } from 'chai';
 import * as bitcoin from 'bitcoinjs-lib';
 import { waitFor } from '../helpers';
 import { browserWire, transportLabel } from '../swaps/engine-client';
-import { teardown, wireScene } from '../swaps/submarine-engine-harness';
+import {
+	RailPayer,
+	teardown,
+	wireScene
+} from '../swaps/submarine-engine-harness';
 
 describe(`submarine swap: roux against beignet's real provider engine over Noise ${transportLabel}`, function () {
 	this.timeout(60_000);
+
+	it('pays a supplied invoice after an external deposit with no attached wallets', async function () {
+		const s = await wireScene('external', browserWire, true);
+		try {
+			const { bolt11, paymentHash } = s.rail.mint({
+				amountMsat: 99350000n,
+				description: 'External invoice',
+				expirySeconds: 21600,
+				minFinalCltvExpiry: 40
+			});
+			const swap = await s.client.swaps.submarine.create(s.peer.idHex, {
+				amountSat: 100000,
+				maxTotalFeeSat: 650,
+				invoice: bolt11,
+				externalInvoice: true,
+				refundDestinationScript: new RailPayer(s.rail).destination
+			});
+			await swap.checkExternalFunding();
+			const done = swap.run({ fund: false });
+			const deposit = await s.funder.fund(swap.record().htlcAddress, 100000n);
+			swap.poke();
+			await waitFor(
+				() => swap.state === 'FUNDING',
+				'discovered deposit',
+				10000
+			);
+			s.chain.height++;
+			s.chain.confirm(deposit.txidHex, s.chain.height);
+			await s.engine.onBlock(s.chain.height);
+			expect(s.rail.lookup(paymentHash).state).to.equal('settled');
+			expect(s.ledger.list()[0].state).to.equal('CLAIM_BROADCAST');
+			s.chain.height++;
+			s.chain.confirm(s.ledger.list()[0].claimTxid!, s.chain.height);
+			swap.poke();
+			await waitFor(() => swap.state === 'SETTLED', 'verified claim', 10000);
+			expect((await done).settledBy).to.equal('chain');
+		} finally {
+			await teardown(s);
+		}
+	});
 
 	it('quotes, creates, funds, the engine pays under the ceiling and claims, the client settles', async function () {
 		const s = await wireScene('settle', browserWire);

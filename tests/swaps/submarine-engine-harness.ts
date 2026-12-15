@@ -295,6 +295,7 @@ export interface IWireScene<T extends EngineClient = BeignetClient> {
 	peer: Awaited<ReturnType<typeof listeningPeer>>;
 	chain: FakeSwapChain;
 	rail: Rail;
+	funder: RailFunder;
 	ledger: SwapLedger;
 	engine: SubmarineSwapProvider;
 	events: string[];
@@ -304,11 +305,13 @@ export interface IWireScene<T extends EngineClient = BeignetClient> {
 export async function wireScene(label: string): Promise<IWireScene>;
 export async function wireScene(
 	label: string,
-	browser: boolean
+	browser: boolean,
+	external?: boolean
 ): Promise<IWireScene<EngineClient>>;
 export async function wireScene(
 	label: string,
-	browser = false
+	browser = false,
+	external = false
 ): Promise<IWireScene<EngineClient>> {
 	const providerKey = sha(`submarine-engine-wire-${label}`);
 	const peer = await listeningPeer(providerKey);
@@ -393,9 +396,19 @@ export async function wireScene(
 					invoiceFinalCltvBlocks: 40
 				}
 			},
-			browser
+			browser,
+			external
 		);
-		return { peer, chain, rail, ledger, engine, events, client };
+		return {
+			peer,
+			chain,
+			rail,
+			funder: new RailFunder(wallet, chain),
+			ledger,
+			engine,
+			events,
+			client
+		};
 	} catch (error) {
 		engine.stop();
 		peer.pm.destroy();

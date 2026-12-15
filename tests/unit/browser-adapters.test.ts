@@ -165,6 +165,39 @@ describe('browser swap adapters', function () {
 		await assert.rejects(chain.getTransaction(ID), /ID mismatch/);
 	});
 
+	it('finds spent swap outputs in address history and rejects malformed hints', async function () {
+		const { routes } = fixture();
+		const chain = new EsploraChain(ENDPOINT, 'regtest');
+		const path = '/address/' + DESTINATION + '/txs';
+		const funding = {
+			txid: ID,
+			status: { confirmed: true, block_height: 100 },
+			vout: [{ scriptpubkey: SCRIPT.toString('hex'), value: 50000 }]
+		};
+		routes.set('/address/' + DESTINATION + '/utxo', []);
+		routes.set(path, [
+			{
+				...funding,
+				txid: SPEND.getId(),
+				vout: [{ scriptpubkey: '00', value: 100 }]
+			},
+			funding
+		]);
+		assert.deepEqual(await chain.findOutputs(SCRIPT), []);
+		assert.deepEqual(await chain.findFundingHistory(SCRIPT), [
+			{ txidHex: ID, vout: 0, height: 100, valueSat: 50000n }
+		]);
+		routes.set(path, [{ ...funding, txid: 'bad' }]);
+		await assert.rejects(chain.findFundingHistory(SCRIPT), /transaction ID/);
+		routes.set(path, [
+			{
+				...funding,
+				vout: [{ scriptpubkey: SCRIPT.toString('hex'), value: -1 }]
+			}
+		]);
+		await assert.rejects(chain.findFundingHistory(SCRIPT), /funding value/);
+	});
+
 	it('binds the LND session to its network and identity before sending', async function () {
 		const { routes, calls } = fixture();
 		const wallet = new BrowserLndWallet(OPTIONS);

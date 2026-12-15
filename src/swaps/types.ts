@@ -22,7 +22,9 @@
  * ceiling and claims the coins with the preimage; unpaid past the refund
  * height, the client refunds itself. The same chain seam serves it, the
  * Lightning seam grows invoice creation and lookup, and a third seam
- * (ISwapFunder) sends the coins.
+ * (ISwapFunder) sends the coins. In external invoice mode the host supplies
+ * an invoice and funds by hand. Roux observes contract spends and leaves
+ * the invoice state unknown. Refunds require manual authorization.
  *
  * One optional seam, ISwapSecretProvider, moves a swap's secrets out of
  * the record and into the host's wallet; see secrets.ts.
@@ -159,6 +161,8 @@ export interface ISwapChain {
 	getOutput(txidHex: string, vout: number): Promise<ISwapChainOutput | null>;
 	/** Optional: outputs paying a script (Electrum listunspent). */
 	findOutputs?(outputScript: Buffer): Promise<ISwapFundingCandidate[]>;
+	/** Optional recovery hints, including outputs spent while the client was offline. */
+	findFundingHistory?(outputScript: Buffer): Promise<ISwapFundingCandidate[]>;
 	/** Optional: the txid that spent an outpoint, when the source can answer. */
 	findSpender?(
 		txidHex: string,
@@ -382,6 +386,8 @@ export interface IReverseSwapRecord {
 		failureReason?: string;
 		/** Paid by someone else: the payer is never asked, the chain decides. */
 		external?: boolean;
+		/** Never prompt for a second payment after external funding was observed. */
+		fundingSeen?: boolean;
 	};
 	funding?: {
 		txidHex: string;
@@ -509,11 +515,14 @@ export interface ISubmarineSwapRecord {
 	bolt11: string;
 	invoiceExpiresAt: number;
 	invoiceFinalCltv: number;
-	invoiceSource: 'minted' | 'supplied';
+	/** External invoices have no node lookup and cannot trigger automatic refunds. */
+	invoiceSource: 'minted' | 'supplied' | 'external';
+	/** Leave at least the provider's quoted invoice lifetime before a manual deposit. */
+	minInvoiceExpirySeconds?: number;
 	providerFundingConfirmations: number;
 	/** The provider stops watching for funding after this (unix seconds). */
 	providerExpiresAt: number;
-	/** Informational: the provider's absolute HTLC expiry ceiling. */
+	/** The provider's absolute HTLC expiry ceiling. */
 	paymentCeilingHeight?: number;
 	refundDestinationScriptHex: string;
 	state: SubmarineSwapState;
@@ -531,6 +540,10 @@ export interface ISubmarineSwapRecord {
 		txidHex?: string;
 		error?: string;
 	};
+	/** Never request another deposit even if the first disappears in a reorg. */
+	externalDepositSeen?: boolean;
+	/** A short deposit can be refunded, but cannot fund the swap. */
+	shortDeposit?: ISubmarineSwapRecord['funding'];
 	funding?: {
 		txidHex: string;
 		vout: number;

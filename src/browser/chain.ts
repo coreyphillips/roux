@@ -226,15 +226,50 @@ export class EsploraChain implements ISwapChain {
 		};
 	}
 
-	async findOutputs(script: Buffer): Promise<ISwapFundingCandidate[]> {
-		await this.verifyNetwork();
+	private scriptAddress(script: Buffer): string {
 		const network =
 			this.network === 'mainnet'
 				? networks.bitcoin
 				: this.network === 'regtest'
 				? networks.regtest
 				: networks.testnet;
-		const addr = address.fromOutputScript(script, network);
+		return address.fromOutputScript(script, network);
+	}
+
+	/** Recent activity for a single-use swap script, including spent deposits.
+	 * These are discovery hints. Swaps check raw transaction bytes, outpoints
+	 * and witnesses before accepting any resolution.
+	 */
+	async findFundingHistory(script: Buffer): Promise<ISwapFundingCandidate[]> {
+		await this.verifyNetwork();
+		const txs = await this.http.json<
+			Array<{
+				txid: string;
+				status: IChainStatus;
+				vout: Array<{ scriptpubkey: string; value: number }>;
+			}>
+		>(`/address/${this.scriptAddress(script)}/txs`);
+		const outputs: ISwapFundingCandidate[] = [];
+		const hex = script.toString('hex');
+		for (const tx of txs) {
+			for (const [vout, output] of tx.vout.entries()) {
+				if (output.scriptpubkey !== hex) continue;
+				if (!Number.isSafeInteger(output.value) || output.value < 0)
+					throw new Error('Invalid historical funding value');
+				outputs.push({
+					txidHex: txid(tx.txid),
+					vout,
+					valueSat: BigInt(output.value),
+					height: tx.status.confirmed ? index(tx.status.block_height) : 0
+				});
+			}
+		}
+		return outputs;
+	}
+
+	async findOutputs(script: Buffer): Promise<ISwapFundingCandidate[]> {
+		await this.verifyNetwork();
+		const addr = this.scriptAddress(script);
 		const coins = await this.http.json<
 			Array<{ txid: string; vout: number; value: number }>
 		>(`/address/${addr}/utxo`);

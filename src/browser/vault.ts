@@ -3,6 +3,7 @@
 import { isPrivate } from '@bitcoinerlab/secp256k1';
 import { gcmsiv } from '@noble/ciphers/aes';
 import { concatBytes } from '@noble/ciphers/utils';
+import { sha256 } from '@noble/hashes/sha256';
 import type { IWalletDataStorage } from '../storage';
 import type { RouxNetwork } from '../types';
 
@@ -11,12 +12,23 @@ const FORMAT = 'roux-vault-v1:';
 const utf8 = new TextEncoder();
 const aad = utf8.encode(FORMAT);
 
-export interface IBrowserVaultOptions {
+export interface IExternalVaultOptions {
 	passphrase: string;
 	network: RouxNetwork;
-	/** Compressed Lightning public keys in hex. */
-	nodeId: string;
+	/** Compressed provider public key in hex. */
 	provider: string;
+}
+
+export interface IBrowserVaultOptions extends IExternalVaultOptions {
+	/** The connected Lightning node's compressed public key in hex. */
+	nodeId: string;
+}
+
+type ExternalTarget = Pick<IExternalVaultOptions, 'network' | 'provider'>;
+
+interface IVaultTarget {
+	slot: string;
+	binding: string;
 }
 
 export class BrowserVaultError extends Error {
@@ -26,13 +38,58 @@ export class BrowserVaultError extends Error {
 	}
 }
 
+const pubkey = /^0[23][0-9a-f]{64}$/i;
+
+function providerBinding({ network, provider }: ExternalTarget): string {
+	if (
+		!['mainnet', 'testnet', 'regtest', 'signet'].includes(network) ||
+		typeof provider !== 'string' ||
+		!pubkey.test(provider)
+	) {
+		throw new BrowserVaultError('Check the network and provider public key.');
+	}
+	return provider.toLowerCase();
+}
+
+function walletTarget(options: IBrowserVaultOptions): IVaultTarget {
+	const { network, nodeId } = options;
+	if (typeof nodeId !== 'string' || !pubkey.test(nodeId))
+		throw new BrowserVaultError('Check the Lightning node public key.');
+	// Preserve the original wallet slot and authenticated v1 binding.
+	return {
+		slot: SLOT,
+		binding: [network, nodeId.toLowerCase(), providerBinding(options)].join(':')
+	};
+}
+
+function externalTarget(options: ExternalTarget): IVaultTarget {
+	const location = globalThis.location;
+	if (
+		location &&
+		(!['https:', 'http:'].includes(location.protocol) ||
+			location.origin === 'null' ||
+			globalThis.isSecureContext === false)
+	) {
+		throw new BrowserVaultError(
+			'Use HTTPS or localhost so swap recovery has a stable browser origin.'
+		);
+	}
+	const binding = ['external', options.network, providerBinding(options)].join(
+		':'
+	);
+	// Keep network and provider out of the cleartext storage and lock names.
+	const slot = SLOT + ':external:' + encode(sha256(utf8.encode(binding)));
+	return { binding, slot };
+}
+
 interface ILease {
+	readonly slot: string;
 	check(): void;
 	release(): Promise<void>;
 }
 
 /** Hold the exclusive Web Lock until the caller has stopped the swap engine. */
-async function acquire(): Promise<ILease> {
+async function acquire(slot: string): Promise<ILease> {
 	if (!globalThis.navigator?.locks || !globalThis.crypto?.subtle) {
 		throw new BrowserVaultError(
 			'Use a browser with Web Locks and Web Crypto on HTTPS or localhost.'
@@ -45,13 +102,14 @@ async function acquire(): Promise<ILease> {
 	return new Promise<ILease>((resolve, reject) => {
 		let held = false;
 		const request = navigator.locks
-			.request(SLOT, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+			.request(slot, { mode: 'exclusive', ifAvailable: true }, (lock) => {
 				if (!lock)
 					throw new BrowserVaultError(
 						'The vault is open in another tab. Close it before continuing.'
 					);
 				held = true;
 				resolve({
+					slot,
 					check(): void {
 						if (!held)
 							throw new BrowserVaultError(
@@ -77,9 +135,9 @@ async function acquire(): Promise<ILease> {
 	});
 }
 
-function read(): string | null {
+function read(slot: string): string | null {
 	try {
-		return localStorage.getItem(SLOT);
+		return localStorage.getItem(slot);
 	} catch {
 		throw new BrowserVaultError(
 			'Browser storage is unavailable. Allow site storage to access the vault.'
@@ -87,9 +145,16 @@ function read(): string | null {
 	}
 }
 
+function copyBackup(slot: string): string {
+	const raw = read(slot);
+	if (raw === null)
+		throw new BrowserVaultError('No vault found in this browser.');
+	return raw;
+}
+
 function checkSlot(lease: ILease, expected: string | null): void {
 	lease.check();
-	if (read() !== expected) {
+	if (read(lease.slot) !== expected) {
 		throw new BrowserVaultError(
 			'The stored vault changed. Stop and check your latest backup before continuing.'
 		);
@@ -99,7 +164,7 @@ function checkSlot(lease: ILease, expected: string | null): void {
 function write(lease: ILease, expected: string | null, next: string): void {
 	checkSlot(lease, expected);
 	try {
-		localStorage.setItem(SLOT, next);
+		localStorage.setItem(lease.slot, next);
 	} catch {
 		throw new BrowserVaultError(
 			'Could not save the vault. Check available space and keep your site data.'
@@ -212,7 +277,9 @@ function unseal(
 		);
 		if (data.binding !== binding) {
 			throw new BrowserVaultError(
-				'Use the original network, Lightning node and provider for this vault.'
+				binding.startsWith('external:')
+					? 'Use a backup from the original network and provider for external payments.'
+					: 'Use the original network, Lightning node and provider for this vault.'
 			);
 		}
 		const peer = decode(data.peer);
@@ -246,8 +313,9 @@ function fresh(binding: string): IContents {
 }
 
 /**
- * One encrypted ledger per origin. Opening is asynchronous, but each store
- * mutation replaces the entire encrypted value before returning to Roux.
+ * Each origin has a wallet ledger and separate external payment ledgers per
+ * network and provider. Each store mutation replaces the entire encrypted
+ * value before returning to Roux.
  * Export a fresh backup after creating swaps. Site data can be cleared.
  */
 export class BrowserVault implements IWalletDataStorage {
@@ -258,35 +326,87 @@ export class BrowserVault implements IWalletDataStorage {
 	}
 
 	static exists(): boolean {
-		return read() !== null;
+		return read(SLOT) !== null;
 	}
 
 	/** Copy the encrypted bytes without requiring a successful unlock. */
 	static exportBackup(): string {
-		const raw = read();
-		if (raw === null)
-			throw new BrowserVaultError('No vault found in this browser.');
-		return raw;
+		return copyBackup(SLOT);
 	}
 
-	static create(options: IBrowserVaultOptions): Promise<BrowserVault> {
-		return BrowserVault.unlock(options, 'create');
+	static async create(options: IBrowserVaultOptions): Promise<BrowserVault> {
+		return BrowserVault.unlock(
+			walletTarget(options),
+			options.passphrase,
+			'create'
+		);
 	}
 
-	static open(options: IBrowserVaultOptions): Promise<BrowserVault> {
-		return BrowserVault.unlock(options, 'open');
+	static async open(options: IBrowserVaultOptions): Promise<BrowserVault> {
+		return BrowserVault.unlock(
+			walletTarget(options),
+			options.passphrase,
+			'open'
+		);
 	}
 
 	/** Authenticate a backup and install it only in an empty browser slot. */
-	static restore(
+	static async restore(
 		options: IBrowserVaultOptions,
 		backup: string
 	): Promise<BrowserVault> {
-		return BrowserVault.unlock(options, 'restore', backup);
+		return BrowserVault.unlock(
+			walletTarget(options),
+			options.passphrase,
+			'restore',
+			backup
+		);
+	}
+
+	static hasExternal(options: ExternalTarget): boolean {
+		return read(externalTarget(options).slot) !== null;
+	}
+
+	static exportExternalBackup(options: ExternalTarget): string {
+		return copyBackup(externalTarget(options).slot);
+	}
+
+	static async createExternal(
+		options: IExternalVaultOptions
+	): Promise<BrowserVault> {
+		return BrowserVault.unlock(
+			externalTarget(options),
+			options.passphrase,
+			'create'
+		);
+	}
+
+	static async openExternal(
+		options: IExternalVaultOptions
+	): Promise<BrowserVault> {
+		return BrowserVault.unlock(
+			externalTarget(options),
+			options.passphrase,
+			'open'
+		);
+	}
+
+	/** Never overwrite current swap recovery records with an older snapshot. */
+	static async restoreExternal(
+		options: IExternalVaultOptions,
+		backup: string
+	): Promise<BrowserVault> {
+		return BrowserVault.unlock(
+			externalTarget(options),
+			options.passphrase,
+			'restore',
+			backup
+		);
 	}
 
 	private static async unlock(
-		{ passphrase, network, nodeId, provider }: IBrowserVaultOptions,
+		{ binding, slot }: IVaultTarget,
+		passphrase: string,
 		mode: 'create' | 'open' | 'restore',
 		backup?: string
 	): Promise<BrowserVault> {
@@ -295,25 +415,10 @@ export class BrowserVault implements IWalletDataStorage {
 				'Use a vault passphrase of at least 12 characters.'
 			);
 		}
-		const pubkey = /^0[23][0-9a-f]{64}$/i;
-		if (
-			!['mainnet', 'testnet', 'regtest', 'signet'].includes(network) ||
-			!pubkey.test(nodeId) ||
-			!pubkey.test(provider)
-		) {
-			throw new BrowserVaultError(
-				'Check the network and both Lightning public keys.'
-			);
-		}
-		const binding = [
-			network,
-			nodeId.toLowerCase(),
-			provider.toLowerCase()
-		].join(':');
-		const lease = await acquire();
+		const lease = await acquire(slot);
 		let key: Uint8Array | undefined;
 		try {
-			const saved = read();
+			const saved = read(slot);
 			if (mode !== 'open' && saved !== null) {
 				throw new BrowserVaultError(
 					'A vault already exists. Unlock it or restore in an empty browser profile.'

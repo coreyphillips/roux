@@ -28,7 +28,8 @@
  * refund with no timeout: the provider may still learn the preimage from a
  * settle, and a refund racing that claim is exactly the loss this client
  * exists to avoid. An invoice the node cannot find blocks it too (fail
- * closed); an operator can override that by hand, never the loop.
+ * closed). With an external invoice the chain is the only observer. The
+ * operator must check the receiving wallet before authorizing a refund.
  *
  * Settlement is the truth in either form: the invoice settled, or the
  * output spent by the claim branch (which carries the preimage). A claim
@@ -39,16 +40,18 @@
 
 import crypto from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
-import { message, swaps } from 'beignet/lightning';
+import { crypto as bcrypto, message, swaps } from 'beignet/lightning';
 import { RouxLog } from '../types';
 import { IPeerLink } from '../link/types';
 import { exchange } from '../link/exchange';
 import { SubmarineSwapStore } from './store';
 import { feeForRate, bumpedFeeRate, replacementFloor } from './fees';
+import { verifySpentFunding } from './funding';
 import { submarineRefundKey } from './secrets';
 import {
 	assertNativeSegwit,
 	isClaimWitness,
+	isRefundWitness,
 	submarineCltvProblem,
 	verifyFundingOutput
 } from './verify';
@@ -68,7 +71,7 @@ import {
 
 export interface ISubmarineSwapDeps {
 	link: IPeerLink;
-	payer: ISwapInvoiceSource;
+	payer?: ISwapInvoiceSource;
 	funder?: ISwapFunder;
 	chain: ISwapChain;
 	store: SubmarineSwapStore;
@@ -95,6 +98,53 @@ function invoiceHoldsHtlc(status: ISwapInvoiceStatus): boolean {
 		status.state === 'accepted' ||
 		(status.htlcsInFlight !== undefined && status.htlcsInFlight > 0)
 	);
+}
+
+/** A refund can recover a short deposit without treating it as funding. */
+function deposit(
+	record: ISubmarineSwapRecord
+): ISubmarineSwapRecord['funding'] {
+	return (
+		record.funding ??
+		(record.invoiceSource === 'external' ? record.shortDeposit : undefined)
+	);
+}
+
+/** Verify a recovered refund built by this client, including its witness. */
+function signedRefund(
+	tx: bitcoin.Transaction,
+	script: Buffer,
+	record: ISubmarineSwapRecord
+): boolean {
+	const output = deposit(record);
+	if (
+		tx.ins.length !== 1 ||
+		tx.locktime !== record.refundHeight ||
+		tx.outs.length !== 1 ||
+		tx.outs[0].script.toString('hex') !== record.refundDestinationScriptHex ||
+		!output
+	)
+		return false;
+	try {
+		const { signature, hashType } = bitcoin.script.signature.decode(
+			tx.ins[0].witness[0]
+		);
+		if (hashType !== bitcoin.Transaction.SIGHASH_ALL) return false;
+		const digest = tx.hashForWitnessV0(
+			0,
+			script,
+			Number(output.valueSat),
+			hashType
+		);
+		return bcrypto.verify(
+			digest,
+			Buffer.from(record.refundPubkeyHex, 'hex'),
+			signature,
+			true
+		);
+	} catch {
+		return false;
+	}
 }
 
 export class SubmarineSwap {
@@ -128,9 +178,15 @@ export class SubmarineSwap {
 	}
 
 	private persist(patch: Partial<ISubmarineSwapRecord>): void {
-		const from = this.rec.state;
+		const previous = this.rec;
+		const from = previous.state;
 		this.rec = this.deps.store.update(this.rec, patch);
-		if (this.rec.state !== from && this.deps.notify) {
+		// An underpayment stays CREATED but the UI must stop displaying
+		// deposit instructions immediately.
+		const depositChanged =
+			previous.externalDepositSeen !== this.rec.externalDepositSeen ||
+			previous.shortDeposit?.txidHex !== this.rec.shortDeposit?.txidHex;
+		if ((this.rec.state !== from || depositChanged) && this.deps.notify) {
 			try {
 				this.deps.notify({
 					swapIdHex: this.rec.swapIdHex,
@@ -189,6 +245,66 @@ export class SubmarineSwap {
 
 	// ─────────────── funding ───────────────
 
+	/** Check the refund key and current deadlines before showing a deposit address. */
+	async checkExternalFunding(): Promise<void> {
+		if (this.rec.invoiceSource !== 'external')
+			throw new SwapError('a wallet owns this invoice', 'state');
+		await submarineRefundKey(this.rec, this.deps.secrets);
+		await this.checkFundingWindow();
+		const stored = this.deps.store.get(this.swapIdHex);
+		if (
+			stored?.state !== 'CREATED' ||
+			stored.funding ||
+			stored.fundingAttempt ||
+			stored.externalDepositSeen ||
+			stored.shortDeposit
+		)
+			throw new SwapError('swap is no longer awaiting a deposit', 'state');
+	}
+
+	private async checkFundingWindow(): Promise<void> {
+		const tip = await this.deps.chain.currentHeight();
+		if (!Number.isSafeInteger(tip) || tip < 1)
+			throw new SwapError('chain height unknown', 'not_configured');
+		if (Date.now() >= this.rec.providerExpiresAt * 1000) {
+			throw new SwapError('the provider funding window has closed', 'deadline');
+		}
+		if (this.rec.invoiceSource === 'external') {
+			const latest =
+				this.rec.invoiceExpiresAt - (this.rec.minInvoiceExpirySeconds ?? 0);
+			if (Date.now() >= latest * 1000)
+				throw new SwapError(
+					'the receiving invoice is too close to expiry',
+					'deadline'
+				);
+			// Beignet reserves three final-CLTV padding blocks on top of
+			// the route budget. The provider's ceiling can be stricter than
+			// our own safety window, especially after a long checkout.
+			const needed =
+				tip +
+				this.rec.providerFundingConfirmations +
+				this.rec.invoiceFinalCltv +
+				this.deps.policy.routeBudgetBlocks +
+				3;
+			if (
+				this.rec.paymentCeilingHeight !== undefined &&
+				needed > this.rec.paymentCeilingHeight
+			)
+				throw new SwapError(
+					'too late to fund within the provider payment ceiling',
+					'deadline'
+				);
+		}
+		const window = submarineCltvProblem({
+			currentHeight: tip,
+			refundHeight: this.rec.refundHeight,
+			fundingConfirmations: this.rec.providerFundingConfirmations,
+			invoiceMinFinalCltv: this.rec.invoiceFinalCltv,
+			policy: this.deps.policy
+		});
+		if (window) throw new SwapError(`too late to fund: ${window}`, 'deadline');
+	}
+
 	/**
 	 * Send the coins through the funder. The attempt is persisted BEFORE
 	 * the wallet is asked, so a crash between the two leaves a record that
@@ -222,6 +338,8 @@ export class SubmarineSwap {
 			);
 		}
 		const funder = this.deps.funder;
+		if (this.rec.invoiceSource === 'external')
+			throw new SwapError('external swaps require manual funding', 'state');
 		if (!funder) {
 			throw new SwapError(
 				'no funder: pass swaps.funder (LndFunder, ClnFunder or your own ISwapFunder), or fund the address yourself and call attachFunding',
@@ -251,18 +369,7 @@ export class SubmarineSwap {
 		// Verify that our wallet can refund this contract before sending coins.
 		await submarineRefundKey(this.rec, this.deps.secrets);
 		const invoice = await this.lookupInvoice();
-		const tip = await this.deps.chain.currentHeight();
-		if (Date.now() >= this.rec.providerExpiresAt * 1000) {
-			throw new SwapError('the provider funding window has closed', 'deadline');
-		}
-		const window = submarineCltvProblem({
-			currentHeight: tip,
-			refundHeight: this.rec.refundHeight,
-			fundingConfirmations: this.rec.providerFundingConfirmations,
-			invoiceMinFinalCltv: this.rec.invoiceFinalCltv,
-			policy: this.deps.policy
-		});
-		if (window) throw new SwapError(`too late to fund: ${window}`, 'deadline');
+		await this.checkFundingWindow();
 		if (invoice.state !== 'open' || invoiceHoldsHtlc(invoice)) {
 			throw new SwapError(
 				`invoice is ${invoice.state}. Funding requires an open invoice without in-flight HTLCs`,
@@ -413,15 +520,33 @@ export class SubmarineSwap {
 		}
 		if (output === undefined)
 			output = await this.deps.chain.getOutput(txidHex, index);
-		const verdict = verifyFundingOutput({
+		const external = this.rec.invoiceSource === 'external';
+		const required = BigInt(this.rec.onchainAmountSat);
+		const candidate = {
 			txidHex,
 			tx,
 			vout: index,
 			outputScript,
-			onchainAmountSat: BigInt(this.rec.onchainAmountSat),
-			output
-		});
-		if (!verdict.ok) {
+			// Also discover positive short deposits for manual recovery.
+			// The required amount is checked before adopting any funding.
+			onchainAmountSat: external ? 1n : required
+		};
+		const verdict = verifyFundingOutput({ ...candidate, output });
+		// An initial backup knows only the script. The provider's claim or
+		// our own refund may have landed before this device saw the deposit.
+		const spent =
+			!verdict.ok && verdict.reason === 'spent' && external
+				? await verifySpentFunding({ ...candidate, chain: this.deps.chain })
+				: null;
+		if (!verdict.ok && !spent) {
+			// A matching on-chain deposit, even one with an unresolved
+			// spender, means it would be unsafe to prompt for payment again.
+			if (
+				external &&
+				verdict.reason === 'spent' &&
+				!this.rec.externalDepositSeen
+			)
+				this.persist({ externalDepositSeen: true });
 			this.deps.log('swap_funding_rejected', {
 				swapId: this.rec.swapIdHex,
 				txid: txidHex,
@@ -429,25 +554,50 @@ export class SubmarineSwap {
 			});
 			return;
 		}
-		const tip = await this.deps.chain.currentHeight();
-		if (this.rec.funding || isTerminalSubmarineSwapState(this.rec.state))
+		const valueSat = verdict.ok ? verdict.valueSat : spent!.valueSat;
+		const short = valueSat < required;
+		if (
+			short &&
+			this.rec.shortDeposit &&
+			BigInt(this.rec.shortDeposit.valueSat) >= valueSat
+		)
 			return;
+		const tip = await this.deps.chain.currentHeight();
+		if (
+			this.rec.funding ||
+			isTerminalSubmarineSwapState(this.rec.state) ||
+			(this.rec.shortDeposit && this.rec.refund)
+		)
+			return;
+		const observed = {
+			txidHex,
+			vout: index,
+			valueSat: valueSat.toString(),
+			firstSeenHeight: tip,
+			confirmedHeight:
+				verdict.ok && verdict.height > 0 ? verdict.height : undefined,
+			source
+		};
+		if (short) {
+			this.persist({ externalDepositSeen: true, shortDeposit: observed });
+			this.deps.log('swap_deposit_short', {
+				swapId: this.rec.swapIdHex,
+				txid: txidHex
+			});
+			return;
+		}
 		this.persist({
 			state: this.rec.state === 'CREATED' ? 'FUNDING' : this.rec.state,
-			funding: {
-				txidHex,
-				vout: index,
-				valueSat: verdict.valueSat.toString(),
-				firstSeenHeight: tip,
-				confirmedHeight: verdict.height > 0 ? verdict.height : undefined,
-				source
-			}
+			...(external
+				? { externalDepositSeen: true, shortDeposit: undefined }
+				: {}),
+			funding: observed
 		});
 		this.deps.log('swap_funding_seen', {
 			swapId: this.rec.swapIdHex,
 			txid: txidHex,
 			vout: index,
-			confirmations: verdict.confirmations,
+			confirmations: verdict.ok ? verdict.confirmations : undefined,
 			source
 		});
 	}
@@ -455,7 +605,7 @@ export class SubmarineSwap {
 	// ─────────────── the invoice ───────────────
 
 	private async lookupInvoice(): Promise<ISwapInvoiceStatus> {
-		if (!this.deps.payer.lookupInvoice) {
+		if (!this.deps.payer?.lookupInvoice) {
 			throw new SwapError(
 				'the payer cannot look invoices up (lookupInvoice); a submarine swap needs it',
 				'not_configured'
@@ -536,14 +686,19 @@ export class SubmarineSwap {
 	private async tickOnce(): Promise<void> {
 		if (isTerminalSubmarineSwapState(this.rec.state)) return;
 		const tip = await this.deps.chain.currentHeight();
-		const invoice = await this.refreshInvoice();
+		const external = this.rec.invoiceSource === 'external';
+		const invoice = external ? null : await this.refreshInvoice();
 		if (isTerminalSubmarineSwapState(this.rec.state)) return;
 
-		if (!this.rec.funding) await this.discoverFunding();
-		if (this.rec.funding) await this.checkFunding(tip);
+		if (!this.rec.funding && !(this.rec.shortDeposit && this.rec.refund))
+			await this.discoverFunding();
+		if (deposit(this.rec)) await this.checkFunding(tip);
 		if (isTerminalSubmarineSwapState(this.rec.state)) return;
 
 		if (this.rec.state === 'CREATED' && !this.rec.funding) {
+			// A manually sent deposit can surface even after the offer and
+			// refund deadline. It still needs a working recovery path.
+			if (external) return;
 			// Never funded: the window closes at the refund height, or when
 			// the invoice can no longer be paid. An unknown invoice on a
 			// minted swap is a lookup problem, not a verdict.
@@ -563,6 +718,7 @@ export class SubmarineSwap {
 			return;
 		}
 		if (
+			!external &&
 			(this.rec.state === 'FUNDING' || this.rec.state === 'FUNDED') &&
 			tip >= this.rec.refundHeight
 		) {
@@ -646,13 +802,25 @@ export class SubmarineSwap {
 				});
 			}
 		}
+		const outputScript = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
 		if (this.deps.chain.findOutputs) {
-			const outputScript = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
 			for (const c of await this.deps.chain.findOutputs(outputScript)) {
 				await this.adoptFunding(c.txidHex, c.vout, 'discovered');
 				if (this.rec.funding) return;
 			}
 		}
+		if (
+			this.rec.invoiceSource === 'external' &&
+			this.deps.chain.findFundingHistory
+		) {
+			for (const c of await this.deps.chain.findFundingHistory(outputScript)) {
+				await this.adoptFunding(c.txidHex, c.vout, 'discovered');
+				if (this.rec.funding) return;
+			}
+		}
+		// A known manual deposit needs chain monitoring only. In particular
+		// do not solicit a provider hint about a short deposit.
+		if (this.rec.externalDepositSeen) return;
 		const status = await this.pollStatus();
 		if (
 			status?.found &&
@@ -668,7 +836,7 @@ export class SubmarineSwap {
 	}
 
 	private async checkFunding(tip: number): Promise<void> {
-		const funding = this.rec.funding!;
+		const funding = deposit(this.rec)!;
 		const output = await this.deps.chain.getOutput(
 			funding.txidHex,
 			funding.vout
@@ -677,6 +845,7 @@ export class SubmarineSwap {
 			await this.classifyMissingFunding();
 			return;
 		}
+		if (!this.rec.funding) return;
 		if (output.height > 0 && funding.confirmedHeight !== output.height) {
 			this.persist({ funding: { ...funding, confirmedHeight: output.height } });
 		}
@@ -712,7 +881,7 @@ export class SubmarineSwap {
 	 * spender at all with the funding unknown to the source is a reorg.
 	 */
 	private async classifyMissingFunding(): Promise<void> {
-		const funding = this.rec.funding!;
+		const funding = deposit(this.rec)!;
 		const outputScript = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
 		const ours = new Map(
 			(this.rec.refund?.attempts ?? []).map((a) => [a.txidHex, a] as const)
@@ -738,7 +907,7 @@ export class SubmarineSwap {
 				}
 			}
 		}
-		if (!spender) {
+		if (!spender && !this.rec.shortDeposit) {
 			const status = await this.pollStatus();
 			if (status?.found && status.resolutionTxid) {
 				spender = status.resolutionTxid.toString('hex');
@@ -788,11 +957,13 @@ export class SubmarineSwap {
 					i.index === funding.vout
 			);
 			if (!input || tx.getId() !== spender) return;
-			if (isClaimWitness(input.witness, script)) {
+			if (this.rec.funding && isClaimWitness(input.witness, script)) {
 				const fundingRaw = await this.deps.chain.getTransaction(
 					funding.txidHex,
 					funding.confirmedHeight
 				);
+				// With no invoice lookup we must verify the full claim signature.
+				if (!fundingRaw && this.rec.invoiceSource === 'external') return;
 				const preimage = fundingRaw
 					? swaps.extractSwapPreimage(tx, {
 							htlc: this.htlc(),
@@ -805,7 +976,9 @@ export class SubmarineSwap {
 					!bitcoin.crypto.sha256(preimage).equals(this.paymentHash())
 				)
 					return;
-				const invoiceSettled = this.rec.invoice?.state === 'settled';
+				const expectedClaim =
+					this.rec.invoice?.state === 'settled' ||
+					this.rec.invoiceSource === 'external';
 				this.persist({
 					state: 'SETTLED',
 					settledBy: this.rec.settledBy ?? 'chain',
@@ -819,19 +992,37 @@ export class SubmarineSwap {
 					}
 				});
 				this.deps.log(
-					invoiceSettled
+					expectedClaim
 						? 'swap_claimed_by_provider'
 						: 'swap_preimage_on_chain_invoice_unpaid',
 					{
 						swapId: this.rec.swapIdHex,
 						txid: spender,
-						level: invoiceSettled ? 'info' : 'error'
+						level: expectedClaim ? 'info' : 'error'
 					}
 				);
 				return;
 			}
-			if (((await this.deps.chain.confirmations(spender, heightHint)) ?? 0) < 1)
+			const confirmations =
+				(await this.deps.chain.confirmations(spender, heightHint)) ?? 0;
+			if (confirmations < 1) return;
+			if (
+				this.rec.invoiceSource === 'external' &&
+				isRefundWitness(input.witness, script)
+			) {
+				// A backup made before funding has no local refund txid. Record
+				// only the observed resolution, never invent signed attempts.
+				if (
+					confirmations < this.deps.policy.refundConfirmations ||
+					!signedRefund(tx, script, this.rec)
+				)
+					return;
+				this.persist({
+					state: 'REFUNDED',
+					resolution: { kind: 'refund', txidHex: spender }
+				});
 				return;
+			}
 			this.persist({
 				state: 'CANCELLED',
 				resolution: { kind: 'other', txidHex: spender }
@@ -850,6 +1041,9 @@ export class SubmarineSwap {
 		});
 		this.persist({
 			funding: undefined,
+			...(this.rec.invoiceSource === 'external'
+				? { externalDepositSeen: true, shortDeposit: undefined }
+				: {}),
 			state:
 				this.rec.state === 'FUNDING' || this.rec.state === 'FUNDED'
 					? 'CREATED'
@@ -868,6 +1062,10 @@ export class SubmarineSwap {
 	 * rather than building a competing spend, and its options are the first
 	 * caller's. `setRefundDestination` waits for it, so a refund cannot
 	 * broadcast to the destination this one just replaced.
+	 *
+	 * External invoice: only pass allowUnknownInvoice after verifying in
+	 * the receiving wallet that the invoice is unpaid and has no payment
+	 * pending. Never call this automatically for external invoices.
 	 */
 	refund(
 		opts: { feeRateSatPerVb?: number; allowUnknownInvoice?: boolean } = {}
@@ -883,14 +1081,19 @@ export class SubmarineSwap {
 		feeRateSatPerVb?: number;
 		allowUnknownInvoice?: boolean;
 	}): Promise<string> {
+		const short =
+			this.rec.invoiceSource === 'external' &&
+			!this.rec.funding &&
+			!!this.rec.shortDeposit;
 		if (
+			!(short && this.rec.state === 'CREATED') &&
 			this.rec.state !== 'FUNDING' &&
 			this.rec.state !== 'FUNDED' &&
 			this.rec.state !== 'REFUND_BROADCAST'
 		) {
 			throw new SwapError(`cannot refund a swap in ${this.rec.state}`, 'state');
 		}
-		const funding = this.rec.funding;
+		const funding = deposit(this.rec);
 		if (!funding) {
 			throw new SwapError('no funding is recorded for this swap', 'state');
 		}
@@ -927,7 +1130,7 @@ export class SubmarineSwap {
 		);
 		// The judgement, last.
 		const tip = await this.deps.chain.currentHeight();
-		if (tip < this.rec.refundHeight) {
+		if (!Number.isSafeInteger(tip) || tip < this.rec.refundHeight) {
 			throw new SwapError(
 				`refund height ${this.rec.refundHeight} not reached (tip ${tip})`,
 				'deadline'
@@ -937,7 +1140,23 @@ export class SubmarineSwap {
 			funding.txidHex,
 			funding.vout
 		);
-		if (!output) {
+		const latest = deposit(this.rec);
+		if (
+			!output ||
+			latest?.txidHex !== funding.txidHex ||
+			latest.vout !== funding.vout ||
+			output.valueSat !== BigInt(funding.valueSat) ||
+			!verifyFundingOutput({
+				txidHex: funding.txidHex,
+				tx: bitcoin.Transaction.fromBuffer(raw),
+				vout: funding.vout,
+				outputScript: Buffer.from(this.rec.htlcOutputScriptHex, 'hex'),
+				onchainAmountSat: BigInt(
+					short ? funding.valueSat : this.rec.onchainAmountSat
+				),
+				output
+			}).ok
+		) {
 			throw new SwapError(
 				'funding output is spent or gone; the next pass classifies it',
 				'funding_invalid'
@@ -951,6 +1170,44 @@ export class SubmarineSwap {
 			});
 			return new SwapError(`refund withheld: ${reason}`, 'refund_blocked');
 		};
+		if (this.rec.invoiceSource === 'external') {
+			if (opts.allowUnknownInvoice !== true)
+				throw blocked(
+					'confirm that the external invoice is unpaid and has no payment pending'
+				);
+			if (
+				this.rec.invoice?.preimageHex ||
+				this.rec.invoice?.state === 'settled' ||
+				(this.rec.invoice && invoiceHoldsHtlc(this.rec.invoice))
+			)
+				throw blocked('invoice has an observed payment or a pending HTLC');
+		} else {
+			await this.checkInvoiceForRefund(opts.allowUnknownInvoice, blocked);
+		}
+		if (isTerminalSubmarineSwapState(this.rec.state)) {
+			throw new SwapError(`swap became ${this.rec.state}`, 'state');
+		}
+		const attempt: ISubmarineSwapRefundAttempt = {
+			txidHex: built.tx.getId(),
+			rawHex: built.tx.toHex(),
+			feeSat: built.feeSat.toString(),
+			feeRateSatPerVb: built.feeRateSatPerVb,
+			builtAt: Date.now()
+		};
+		// Persisted BEFORE broadcast: a crash after the send still knows the bytes.
+		this.persist({
+			state: 'REFUND_BROADCAST',
+			refund: { attempts: [...(this.rec.refund?.attempts ?? []), attempt] },
+			refundBlockedReason: undefined
+		});
+		await this.broadcastLatest(tip);
+		return attempt.txidHex;
+	}
+
+	private async checkInvoiceForRefund(
+		allowUnknownInvoice: boolean | undefined,
+		blocked: (reason: string) => SwapError
+	): Promise<void> {
 		let invoice: ISwapInvoiceStatus;
 		try {
 			invoice = await this.lookupInvoice();
@@ -979,29 +1236,11 @@ export class SubmarineSwap {
 				'an HTLC is in flight for the invoice: the provider may still settle it'
 			);
 		}
-		if (invoice.state === 'unknown' && !opts.allowUnknownInvoice) {
+		if (invoice.state === 'unknown' && !allowUnknownInvoice) {
 			throw blocked(
 				'the node does not know the invoice; pass allowUnknownInvoice to refund anyway'
 			);
 		}
-		if (isTerminalSubmarineSwapState(this.rec.state)) {
-			throw new SwapError(`swap became ${this.rec.state}`, 'state');
-		}
-		const attempt: ISubmarineSwapRefundAttempt = {
-			txidHex: built.tx.getId(),
-			rawHex: built.tx.toHex(),
-			feeSat: built.feeSat.toString(),
-			feeRateSatPerVb: built.feeRateSatPerVb,
-			builtAt: Date.now()
-		};
-		// Persisted BEFORE broadcast: a crash after the send still knows the bytes.
-		this.persist({
-			state: 'REFUND_BROADCAST',
-			refund: { attempts: [...(this.rec.refund?.attempts ?? []), attempt] },
-			refundBlockedReason: undefined
-		});
-		await this.broadcastLatest(tip);
-		return attempt.txidHex;
 	}
 
 	private async broadcastLatest(tip: number): Promise<void> {
@@ -1060,7 +1299,7 @@ export class SubmarineSwap {
 		}
 		// The output may have gone to the provider's claim meanwhile; our own
 		// unconfirmed refund spending it is not a resolution yet.
-		const funding = this.rec.funding;
+		const funding = deposit(this.rec);
 		if (!funding) return;
 		const output = await this.deps.chain.getOutput(
 			funding.txidHex,
@@ -1069,7 +1308,7 @@ export class SubmarineSwap {
 		if (!output) {
 			const before = this.rec.state;
 			await this.classifyMissingFunding();
-			if (this.rec.state !== before || !this.rec.funding) return;
+			if (this.rec.state !== before || !deposit(this.rec)) return;
 		}
 		const latest = attempts[attempts.length - 1];
 		if (!latest) return;
@@ -1093,7 +1332,7 @@ export class SubmarineSwap {
 		const latest = attempts[attempts.length - 1];
 		if (!latest || this.rec.state !== 'REFUND_BROADCAST') return null;
 		const height = tip ?? (await this.deps.chain.currentHeight());
-		const funding = this.rec.funding;
+		const funding = deposit(this.rec);
 		if (!funding) return null;
 		const raw = await this.deps.chain.getTransaction(
 			funding.txidHex,
@@ -1154,6 +1393,7 @@ export class SubmarineSwap {
 	/** After a restart: an unfunded swap whose window closed. */
 	markCancelled(): void {
 		if (
+			this.rec.invoiceSource !== 'external' &&
 			!isTerminalSubmarineSwapState(this.rec.state) &&
 			!this.rec.funding &&
 			!this.rec.fundingAttempt

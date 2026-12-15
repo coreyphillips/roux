@@ -26,6 +26,7 @@ interface IScene {
 	storage: MemoryStorage;
 	logs: string[];
 	reopen(provider?: ISwapSecretProvider): SwapClient;
+	withoutPayer(): SwapClient;
 }
 
 const hostKeys: ISwapSecretProvider = {
@@ -45,12 +46,12 @@ function scene(
 	const storage = new MemoryStorage();
 	const payer = new FakePayer(storage);
 	const logs: string[] = [];
-	const make = (walletKeys = secrets): SwapClient =>
+	const make = (walletKeys = secrets, external = false): SwapClient =>
 		new SwapClient({
 			link: clientLink,
 			network: 'regtest',
 			secrets: walletKeys,
-			payer,
+			payer: external ? undefined : payer,
 			chain,
 			storage,
 			policy: {
@@ -68,7 +69,8 @@ function scene(
 		payer,
 		storage,
 		logs,
-		reopen: make
+		reopen: make,
+		withoutPayer: () => make(secrets, true)
 	};
 }
 
@@ -733,6 +735,239 @@ describe('ReverseSwap lifecycle', function () {
 	});
 
 	describe('paid externally', function () {
+		it('requires opt-in and an explicit native SegWit destination before contacting the provider', async function () {
+			const s = scene();
+			const swapsClient = s.withoutPayer();
+			const amountSat = 100_000;
+			const destinationScript = s.payer.destination;
+			expect(
+				await swapsClient.reverse
+					.create(s.provider.id, { amountSat, destinationScript })
+					.catch((err) => err.code)
+			).to.equal('not_configured');
+			for (const script of [undefined, Buffer.alloc(25)]) {
+				expect(
+					await s.client.reverse
+						.create(s.provider.id, {
+							amountSat,
+							externalPayment: true,
+							destinationScript: script
+						})
+						.catch((err) => err.code)
+				).to.equal('destination');
+			}
+			expect(s.provider.received).to.be.empty;
+			expect(s.payer.calls).to.be.empty;
+		});
+
+		it('checks recoverability and remaining time before returning an external invoice', async function () {
+			let derivations = 0;
+			const s = scene(
+				{},
+				{
+					...hostKeys,
+					deriveClaimKey: () => Buffer.alloc(32, ++derivations)
+				}
+			);
+			const params = {
+				amountSat: 100_000,
+				externalPayment: true,
+				destinationScript: s.payer.destination
+			};
+			expect(
+				await s
+					.withoutPayer()
+					.reverse.create(s.provider.id, params)
+					.catch((err) => err.code)
+			).to.equal('secrets');
+			expect(s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)).to.be.null;
+			const late = scene();
+			let reads = 0;
+			late.chain.currentHeight = async (): Promise<number> =>
+				++reads === 1 ? 1000 : 1137;
+			expect(
+				await late
+					.withoutPayer()
+					.reverse.create(late.provider.id, params)
+					.catch((err) => err.code)
+			).to.equal('deadline');
+			expect(late.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)).to.be.null;
+		});
+
+		it('reserves the invoice in one write and claims to the supplied address without a payer after restart', async function () {
+			const s = scene();
+			const save = s.storage.saveWalletData.bind(s.storage);
+			let writes = 0;
+			s.storage.saveWalletData = (key, value): void => {
+				writes++;
+				save(key, value);
+			};
+			const destinationScript = Buffer.from('5120' + '23'.repeat(32), 'hex');
+			const swap = await s.withoutPayer().reverse.create(s.provider.id, {
+				amountSat: 100_000,
+				externalPayment: true,
+				destinationScript
+			});
+			expect(writes).to.equal(1);
+			const saved = stored(s, swap.swapIdHex);
+			expect(saved.state).to.equal('PAYING');
+			expect(saved.payment).to.include({ status: 'pending', external: true });
+			expect(saved.bolt11).to.equal(
+				s.provider.swaps.get(swap.swapIdHex)!.bolt11
+			);
+			expect(() => swap.pay()).to.throw(/paid externally/);
+			const attached = await s.reopen().reverse.resume({ pay: true });
+			expect(attached.needsPayment).to.be.empty;
+			expect(attached.resumed).to.have.length(1);
+			expect(s.payer.tracked).to.be.empty;
+			expect(s.payer.calls).to.be.empty;
+			s.provider.fund(s.chain, swap.swapIdHex);
+			const again = s.withoutPayer();
+			const report = await again.reverse.resume({ pay: true });
+			expect(report.errors).to.be.empty;
+			expect(again.reverse.list()[0].state).to.equal('PAYING');
+			expect(s.chain.broadcasts).to.be.empty;
+			s.chain.mine(1);
+			const done = report.resumed[0].run();
+			await waitFor(() => s.chain.broadcasts.length > 0, 'external swap claim');
+			const claimed = s.chain.txs.get(s.chain.broadcasts[0])!.tx;
+			expect(claimed.outs[0].script.equals(destinationScript)).to.be.true;
+			expect(claimed.ins[0].witness[1].toString('hex')).to.equal(
+				saved.preimageHex
+			);
+			s.chain.mine(1);
+			report.resumed[0].poke();
+			expect((await done).state).to.equal('CLAIMED');
+			expect(s.payer.calls).to.be.empty;
+		});
+
+		it('recovers a confirmed spend from a pre-payment backup only after verifying the claim witness', async function () {
+			const s = scene();
+			const swap = await s.withoutPayer().reverse.create(s.provider.id, {
+				amountSat: 100_000,
+				externalPayment: true,
+				destinationScript: s.payer.destination
+			});
+			const backup = s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)!;
+			s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+			await swap.tick();
+			const claim = s.chain.broadcasts[0];
+			s.chain.mine(1);
+			// No provider outpoint hint or unspent outputs remain.
+			s.provider.swaps.get(swap.swapIdHex)!.fundingTxid = undefined;
+			Object.assign(s.chain, {
+				findFundingHistory: s.chain.findOutputs.bind(s.chain)
+			});
+			s.chain.findOutputs = async (): Promise<[]> => [];
+			const witness = s.chain.txs.get(claim)!.tx.ins[0].witness;
+			const signature = witness[0];
+			witness[0] = Buffer.alloc(signature.length);
+			s.storage.saveWalletData(REVERSE_SWAP_STORAGE_KEY, backup);
+			const restored = await s.withoutPayer().reverse.resume();
+			expect(restored.errors).to.be.empty;
+			expect(restored.resumed[0].state).to.equal('PAYING');
+			expect(restored.resumed[0].record().claim).to.be.undefined;
+			witness[0] = signature;
+			await restored.resumed[0].tick();
+			expect(restored.resumed[0].state).to.equal('CLAIMED');
+			expect(restored.resumed[0].record().claim?.confirmedTxidHex).to.equal(
+				claim
+			);
+			expect(s.chain.broadcasts).to.deep.equal([claim]);
+		});
+
+		it('retries unavailable history after the refund height until a past claim can be verified', async function () {
+			const s = scene();
+			const swap = await s.withoutPayer().reverse.create(s.provider.id, {
+				amountSat: 100_000,
+				externalPayment: true,
+				destinationScript: s.payer.destination
+			});
+			const backup = s.storage.loadWalletData(REVERSE_SWAP_STORAGE_KEY)!;
+			const funding = s.provider.fund(s.chain, swap.swapIdHex, {
+				height: 1000
+			});
+			await swap.tick();
+			const claim = s.chain.broadcasts[0];
+			s.chain.mine(150);
+			Object.assign(s.chain, {
+				findFundingHistory: s.chain.findOutputs.bind(s.chain)
+			});
+			s.chain.findOutputs = async (): Promise<[]> => [];
+			s.storage.saveWalletData(REVERSE_SWAP_STORAGE_KEY, backup);
+			// Both the provider and the chain hint at the same unavailable tx.
+			s.chain.unknownTxids.add(funding);
+			const report = await s.withoutPayer().reverse.resume();
+			expect(report.errors).to.be.empty;
+			const restored = report.resumed[0];
+			expect(restored.state).to.equal('PAYING');
+			s.chain.unknownTxids.delete(funding);
+			s.chain.unknownTxids.add(claim);
+			await restored.tick();
+			expect(restored.state).to.equal('PAYING');
+			s.chain.findSpender = async (): Promise<string> => claim;
+			await restored.tick();
+			expect(restored.state).to.equal('PAYING');
+			s.chain.unknownTxids.delete(claim);
+			await restored.tick();
+			expect(restored.state).to.equal('CLAIMED');
+			expect(restored.record().claim?.confirmedTxidHex).to.equal(claim);
+			expect(s.chain.broadcasts).to.deep.equal([claim]);
+		});
+
+		it('does not defer expiry for a history hint whose transaction pays a different script', async function () {
+			const s = scene();
+			const swap = await s.withoutPayer().reverse.create(s.provider.id, {
+				amountSat: 100_000,
+				externalPayment: true,
+				destinationScript: s.payer.destination
+			});
+			const txidHex = s.provider.fund(s.chain, swap.swapIdHex, {
+				script: s.payer.destination,
+				height: 1000
+			});
+			Object.assign(s.chain, {
+				findFundingHistory: async (): ReturnType<MockChain['findOutputs']> => [
+					{ txidHex, vout: 0, height: 1000, valueSat: 100_000n }
+				]
+			});
+			s.chain.mine(150);
+			await swap.tick();
+			expect(swap.state).to.equal('EXPIRED');
+			expect(swap.record().payment?.fundingSeen).to.be.undefined;
+		});
+
+		it('remembers an external deposit through a reorg and follows its replacement', async function () {
+			const s = scene();
+			const external = s.withoutPayer();
+			const swap = await external.reverse.create(s.provider.id, {
+				amountSat: 100_000,
+				externalPayment: true,
+				destinationScript: s.payer.destination
+			});
+			const changes: IReverseSwapRecord[] = [];
+			external.reverse.onChange(({ record }) => changes.push(record));
+			const old = s.provider.fund(s.chain, swap.swapIdHex);
+			await swap.tick();
+			expect(changes).to.have.length(1);
+			expect(changes[0].state).to.equal('PAYING');
+			expect(changes[0].payment?.fundingSeen).to.equal(true);
+			s.chain.evict(old);
+			await swap.tick();
+			const report = await s.withoutPayer().reverse.resume({ pay: true });
+			const restored = report.resumed[0];
+			expect(restored.state).to.equal('PAYING');
+			expect(restored.record().funding).to.be.undefined;
+			expect(restored.record().payment?.fundingSeen).to.equal(true);
+			expect(report.needsPayment).to.be.empty;
+			const replacement = s.provider.fund(s.chain, swap.swapIdHex, {
+				height: 1000
+			});
+			await restored.tick();
+			expect(restored.record().funding?.txidHex).to.equal(replacement);
+			expect(restored.state).to.equal('CLAIM_BROADCAST');
+		});
+
 		it('verifies the recovery wallet before reserving the swap for an external payment', async function () {
 			const s = scene({}, hostKeys);
 			const swap = await s.client.reverse.create(s.provider.id, {

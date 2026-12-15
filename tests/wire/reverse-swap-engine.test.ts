@@ -175,7 +175,12 @@ class HoldPayer implements ISwapLightningPayer {
 describe(`reverse swap: roux against beignet's real provider engine over Noise ${transportLabel}`, function () {
 	this.timeout(60_000);
 
-	it('quotes, creates, pays, claims from the mempool and the engine settles on the preimage', async function () {
+	it('quotes, creates, pays, claims from the mempool and the engine settles on the preimage', () =>
+		exercise(false));
+	it('claims after an external payment with no attached wallets', () =>
+		exercise(true));
+
+	async function exercise(external: boolean): Promise<void> {
 		const providerKey = sha('swap-engine-wire-provider');
 		const peer = await listeningPeer(providerKey);
 		const chain = new FakeSwapChain();
@@ -250,9 +255,14 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 				{
 					payer: new HoldPayer(holds, chain),
 					chain: new ClientChainView(chain),
-					policy: { statusPollMs: 0, chainPollMs: 20, minRefundDeltaBlocks: 30 }
+					policy: {
+						statusPollMs: 0,
+						chainPollMs: 20,
+						minRefundDeltaBlocks: 30
+					}
 				},
-				browserWire
+				browserWire,
+				external
 			);
 			const quote = await client.swaps.quote(peer.idHex, {
 				direction: 'reverse',
@@ -261,12 +271,22 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 			expect(quote.accepted).to.equal(true);
 			expect(quote.totalFeeSat).to.equal(50n + 200n + 400n);
 
+			const payingWallet = new HoldPayer(holds, chain);
 			const swap = await client.swaps.reverse.create(peer.idHex, {
-				amountSat: 100_000
+				amountSat: 100_000,
+				...(external
+					? {
+							externalPayment: true,
+							destinationScript: payingWallet.destination
+					  }
+					: {})
 			});
 			expect(swap.record().refundHeight).to.equal(5_060);
 			expect(ledger.list()[0].state).to.equal('CREATED');
 			const done = swap.run();
+			const payment = external
+				? payingWallet.payInvoice(swap.record().bolt11)
+				: undefined;
 
 			await waitFor(
 				() => ledger.list()[0].state === 'FUNDING_BROADCAST',
@@ -296,8 +316,16 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 			swap.poke();
 			const final = await done;
 			expect(final.state).to.equal('CLAIMED');
-			expect(final.payment!.status).to.equal('succeeded');
-			expect(final.payment!.preimageHex).to.equal(final.preimageHex);
+			if (payment) {
+				expect((await payment).status).to.equal('succeeded');
+				expect(final.payment!.external).to.equal(true);
+				expect(final.destinationScriptHex).to.equal(
+					payingWallet.destination.toString('hex')
+				);
+			} else {
+				expect(final.payment!.status).to.equal('succeeded');
+				expect(final.payment!.preimageHex).to.equal(final.preimageHex);
+			}
 			expect(events).to.deep.equal([
 				'swap:created',
 				'swap:held',
@@ -311,5 +339,5 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 			engine.stop();
 			peer.pm.destroy();
 		}
-	});
+	}
 });

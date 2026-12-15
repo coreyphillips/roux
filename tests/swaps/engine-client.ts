@@ -78,7 +78,8 @@ function browserFixtures(
 export async function connectEngineClient(
 	peer: Peer,
 	fixtures: IFixtures,
-	browser: boolean
+	browser: boolean,
+	external = false
 ): Promise<EngineClient> {
 	const network = 'regtest';
 	if (!browser) {
@@ -86,7 +87,9 @@ export async function connectEngineClient(
 			link: new NoisePeerLink({ network }),
 			network,
 			storage: new MemoryStorage(),
-			swaps: fixtures
+			swaps: external
+				? { chain: fixtures.chain, policy: fixtures.policy }
+				: fixtures
 		});
 		await client.connect(`${peer.idHex}@127.0.0.1:${peer.port}`);
 		return client;
@@ -115,7 +118,8 @@ export async function connectEngineClient(
 			link,
 			network,
 			storage: new sdk.MemoryStorage(),
-			...browserFixtures(fixtures, sdk.Buffer)
+			...browserFixtures(fixtures, sdk.Buffer),
+			...(external ? { payer: undefined, funder: undefined } : {})
 		});
 		return {
 			swaps,

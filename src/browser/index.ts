@@ -17,3 +17,6 @@ export {
 	EphemeralStorageError,
 	type IWalletDataStorage
 } from '../storage';
+export { decodeSuppliedInvoice, toOutputScript } from '../swaps/verify';
+export { submarineOnchainFor } from '../boltz/amounts';
+export { destinationAddress } from './address';

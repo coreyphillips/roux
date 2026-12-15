@@ -3,7 +3,8 @@ import { isPrivate } from '@bitcoinerlab/secp256k1';
 import {
 	BrowserVault,
 	BrowserVaultError,
-	IBrowserVaultOptions
+	IBrowserVaultOptions,
+	IExternalVaultOptions
 } from '../../src/browser/vault';
 
 const options: IBrowserVaultOptions = {
@@ -13,20 +14,39 @@ const options: IBrowserVaultOptions = {
 	passphrase: 'blue sky near the horizon'
 };
 
+const external: IExternalVaultOptions = {
+	provider: options.provider,
+	network: options.network,
+	passphrase: options.passphrase
+};
+
 /** Simulate two tabs sharing the same storage area and lock manager. */
 class Browser {
-	slot: string | null = null;
+	readonly slots = new Map<string, string>();
+	private readonly locks = new Set<string>();
 	writes: 'ok' | 'quota' | 'discard' = 'ok';
-	held = false;
 	revoke?: () => void;
 
-	getItem(): string | null {
-		return this.slot;
+	get held(): boolean {
+		return this.locks.size > 0;
 	}
 
-	setItem(_key: string, value: string): void {
+	get slot(): string | null {
+		return this.getItem('roux:browser-vault');
+	}
+
+	set slot(value: string | null) {
+		if (value === null) this.slots.delete('roux:browser-vault');
+		else this.slots.set('roux:browser-vault', value);
+	}
+
+	getItem(key: string): string | null {
+		return this.slots.get(key) ?? null;
+	}
+
+	setItem(key: string, value: string): void {
 		if (this.writes === 'quota') throw new Error('full');
-		if (this.writes === 'ok') this.slot = value;
+		if (this.writes === 'ok') this.slots.set(key, value);
 	}
 
 	async request(
@@ -35,22 +55,22 @@ class Browser {
 		callback: LockGrantedCallback
 	): Promise<void> {
 		assert.deepEqual(opts, { mode: 'exclusive', ifAvailable: true });
-		if (this.held) return callback(null);
-		this.held = true;
+		if (this.locks.has(name)) return callback(null);
+		this.locks.add(name);
 		try {
 			const stolen = new Promise<void>((_, reject) => {
 				this.revoke = (): void => reject(new Error('stolen'));
 			});
 			await Promise.race([callback({ name, mode: 'exclusive' }), stolen]);
 		} finally {
-			this.held = false;
+			this.locks.delete(name);
 		}
 	}
 }
 
 describe('BrowserVault', function () {
 	let browser: Browser;
-	const globals = ['localStorage', 'navigator'] as const;
+	const globals = ['localStorage', 'navigator', 'location'] as const;
 	const original = globals.map((name) =>
 		Object.getOwnPropertyDescriptor(globalThis, name)
 	);
@@ -220,6 +240,126 @@ describe('BrowserVault', function () {
 		);
 		assert.equal(browser.slot, backup);
 		await vault.close();
+	});
+
+	it('keeps external payments independent of connected wallets and other providers', async function () {
+		assert.equal(BrowserVault.hasExternal(external), false);
+		assert.throws(
+			() => BrowserVault.exportExternalBackup(external),
+			/No vault/
+		);
+		const first = await BrowserVault.createExternal(external);
+		const upper = { ...external, provider: options.provider.toUpperCase() };
+		const other = { ...external, provider: options.nodeId };
+		assert.equal(BrowserVault.hasExternal(upper), true);
+		assert.equal(BrowserVault.hasExternal(other), false);
+		assert.equal(
+			BrowserVault.hasExternal({ ...external, network: 'mainnet' }),
+			false
+		);
+		assert.equal(BrowserVault.exists(), false);
+		await assert.rejects(BrowserVault.openExternal(upper), /another tab/);
+		const second = await BrowserVault.createExternal(other);
+		const wallet = await BrowserVault.create(options);
+		first.saveWalletData('swap', 'first preimage');
+		second.saveWalletData('swap', 'second preimage');
+		wallet.saveWalletData('swap', 'node preimage');
+		assert.equal(browser.slots.size, 3);
+		for (const [name, raw] of browser.slots) {
+			assert(!name.includes(options.provider));
+			assert(!name.includes(options.network));
+			assert(!Buffer.from(raw.split(':')[1], 'base64').includes('preimage'));
+		}
+		const peer = first.peerKey();
+		assert(isPrivate(peer));
+		assert.notDeepEqual(peer, second.peerKey());
+		assert.notDeepEqual(peer, wallet.peerKey());
+		assert.equal(BrowserVault.exportBackup(), wallet.exportBackup());
+		assert.equal(
+			BrowserVault.exportExternalBackup(upper),
+			first.exportBackup()
+		);
+		assert.equal(
+			BrowserVault.exportExternalBackup(other),
+			second.exportBackup()
+		);
+		await first.close();
+		await assert.rejects(
+			BrowserVault.openExternal({
+				...external,
+				passphrase: 'incorrect passphrase'
+			}),
+			/Incorrect passphrase/
+		);
+		const reopened = await BrowserVault.openExternal(upper);
+		assert.deepEqual(reopened.peerKey(), peer);
+		assert.equal(reopened.loadWalletData('swap'), 'first preimage');
+		assert.equal(second.loadWalletData('swap'), 'second preimage');
+		assert.equal(wallet.loadWalletData('swap'), 'node preimage');
+		await Promise.all([reopened.close(), second.close(), wallet.close()]);
+		assert.equal(browser.held, false);
+	});
+
+	it('authenticates external snapshots and never rolls back current recovery data', async function () {
+		const vault = await BrowserVault.createExternal(external);
+		const old = vault.exportBackup();
+		const peer = vault.peerKey();
+		vault.saveWalletData('swaps:reverse', 'claim key');
+		vault.saveWalletData('swaps:submarine', 'refund key');
+		const backup = vault.exportBackup();
+		await vault.close();
+		await assert.rejects(
+			BrowserVault.createExternal(external),
+			/already exists/
+		);
+		await assert.rejects(
+			BrowserVault.restoreExternal(external, old),
+			/already exists/
+		);
+		assert.equal(BrowserVault.exportExternalBackup(external), backup);
+		browser.slots.clear();
+		for (const change of [
+			{ network: 'mainnet' as const },
+			{ provider: options.nodeId }
+		]) {
+			await assert.rejects(
+				BrowserVault.restoreExternal({ ...external, ...change }, backup),
+				/original network/
+			);
+		}
+		await assert.rejects(
+			BrowserVault.restore(options, backup),
+			/original network/
+		);
+		assert.equal(browser.slots.size, 0);
+		const wallet = await BrowserVault.create(options);
+		await assert.rejects(
+			BrowserVault.restoreExternal(external, wallet.exportBackup()),
+			/original network/
+		);
+		await wallet.close();
+		assert.equal(BrowserVault.hasExternal(external), false);
+		const restored = await BrowserVault.restoreExternal(external, backup);
+		assert.deepEqual(restored.peerKey(), peer);
+		assert.equal(restored.loadWalletData('swaps:reverse'), 'claim key');
+		assert.equal(restored.loadWalletData('swaps:submarine'), 'refund key');
+		await restored.close();
+	});
+
+	it('rejects invalid provider identities and unstable file origins before creating external data', async function () {
+		await assert.rejects(
+			BrowserVault.createExternal({ ...external, provider: 'invalid' }),
+			/provider public key/
+		);
+		Object.defineProperty(globalThis, 'location', {
+			configurable: true,
+			value: { protocol: 'file:', origin: 'null' }
+		});
+		await assert.rejects(
+			BrowserVault.createExternal(external),
+			/HTTPS or localhost/
+		);
+		assert.equal(browser.slots.size, 0);
 	});
 
 	it('refuses to continue without Web Locks or accessible storage', async function () {

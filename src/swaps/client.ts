@@ -6,7 +6,7 @@
  *   reverse.create()   SWAP_CREATE (50) -> SWAP_CREATE_ACK (51); the ack is
  *                      verified (the contract rebuilt from OUR hash and key,
  *                      the invoice decoded, the fee and refund window inside
- *                      policy) and only then a CREATED record is persisted.
+ *                      policy) and only then the record is persisted.
  *                      Nothing is paid here.
  *   reverse.run()      create, pay, and follow the swap to its end.
  *   reverse.resume()   after a restart: every unresolved record re-checked.
@@ -126,6 +126,12 @@ export interface IReverseSwapCreateParams {
 	preimage?: Buffer;
 	/** Native-segwit output script the claim pays; default the payer's wallet. */
 	destinationScript?: Buffer;
+	/**
+	 * Hand the invoice to another wallet. Requires an explicit destinationScript.
+	 * The swap starts in PAYING and never calls a Lightning payer, even on resume.
+	 * Back up the record before showing its bolt11, then monitor with swap.run().
+	 */
+	externalPayment?: boolean;
 	timeoutMs?: number;
 }
 
@@ -240,9 +246,12 @@ export class ReverseSwapClient {
 		this.store = new ReverseSwapStore(options.storage ?? new MemoryStorage());
 	}
 
-	private deps(): { payer: ISwapLightningPayer; chain: ISwapChain } {
+	private deps(external = false): {
+		payer?: ISwapLightningPayer;
+		chain: ISwapChain;
+	} {
 		const missing = [
-			!this.options.payer
+			!external && !this.options.payer
 				? 'payer (LndPayer, ClnPayer or your own ISwapLightningPayer)'
 				: null,
 			!this.options.chain
@@ -255,10 +264,16 @@ export class ReverseSwapClient {
 				'not_configured'
 			);
 		}
-		return { payer: this.options.payer!, chain: this.options.chain! };
+		return {
+			payer: external ? undefined : this.options.payer,
+			chain: this.options.chain!
+		};
 	}
 
 	private wrap(record: IReverseSwapRecord): ReverseSwap {
+		if (record.state === 'CREATED' && record.payment?.external) {
+			throw new SwapError('invalid external payment record', 'storage');
+		}
 		if (record.network !== this.options.network) {
 			throw new SwapError(
 				`swap ${record.swapIdHex} belongs to ${record.network}, client uses ${this.options.network}`,
@@ -267,7 +282,7 @@ export class ReverseSwapClient {
 		}
 		const existing = this.live.get(record.swapIdHex);
 		if (existing) return existing;
-		const { payer, chain } = this.deps();
+		const { payer, chain } = this.deps(record.payment?.external === true);
 		const swap = new ReverseSwap(record, {
 			link: this.options.link,
 			payer,
@@ -298,15 +313,32 @@ export class ReverseSwapClient {
 	}
 
 	/**
-	 * Open a swap: verified terms, persisted CREATED, nothing paid. The
-	 * destination is resolved now so a claim after a crash needs no wallet.
+	 * Open a swap: verified terms, nothing paid. External invoices are
+	 * reserved in the initial write, so even a crash cannot leave a CREATED
+	 * record that another client might pay. Claims use the saved destination.
 	 */
 	async create(
 		providerPubkeyHex: string,
 		params: IReverseSwapCreateParams
 	): Promise<ReverseSwap> {
 		const peer = assertPubkeyHex(providerPubkeyHex, 'provider pubkey');
-		const { payer, chain } = this.deps();
+		if (
+			params.externalPayment !== undefined &&
+			typeof params.externalPayment !== 'boolean'
+		) {
+			throw new SwapError('externalPayment must be a boolean', 'policy');
+		}
+		const external = params.externalPayment === true;
+		const { payer, chain } = this.deps(external);
+		const destinationScript =
+			params.destinationScript &&
+			assertNativeSegwit(Buffer.from(params.destinationScript));
+		if (external && !destinationScript) {
+			throw new SwapError(
+				'external payment requires destinationScript',
+				'destination'
+			);
+		}
 		const secrets = this.options.secrets;
 		if (this.options.refuseEphemeralStorage ?? !this.options.storage) {
 			throw new EphemeralStorageError(
@@ -352,11 +384,11 @@ export class ReverseSwapClient {
 			params.timeoutMs ?? this.policy.replyTimeoutMs
 		);
 		let destination: Buffer;
-		if (params.destinationScript) {
-			destination = assertNativeSegwit(Buffer.from(params.destinationScript));
+		if (destinationScript) {
+			destination = destinationScript;
 		} else if (this.options.destination) {
 			destination = assertNativeSegwit(await this.options.destination());
-		} else if (payer.newDestinationScript) {
+		} else if (payer?.newDestinationScript) {
 			destination = assertNativeSegwit(await payer.newDestinationScript());
 		} else {
 			throw new SwapError(
@@ -440,6 +472,28 @@ export class ReverseSwapClient {
 			state: 'CREATED',
 			updatedAt: Date.now()
 		};
+		if (external) {
+			await reverseSwapSecrets(record, secrets);
+			const tip = await chain.currentHeight();
+			if (!Number.isSafeInteger(tip) || tip < 1)
+				throw new SwapError('chain height unknown', 'not_configured');
+			if (
+				Date.now() >= record.invoiceExpiresAt * 1000 ||
+				tip + this.policy.minFundingConfirmations >=
+					record.refundHeight - this.policy.claimSafetyBlocks
+			) {
+				throw new SwapError(
+					'insufficient time to pay and claim this swap',
+					'deadline'
+				);
+			}
+			record.state = 'PAYING';
+			record.payment = {
+				startedAt: Date.now(),
+				status: 'pending',
+				external: true
+			};
+		}
 		const stored = this.store.insert(record);
 		this.log('swap_created', {
 			swapId: stored.swapIdHex,
@@ -489,7 +543,7 @@ export class ReverseSwapClient {
 				await reverseSwapSecrets(record, this.options.secrets);
 				if (record.state === 'CREATED') {
 					const { payer, chain } = this.deps();
-					const known = await payer.trackPayment(
+					const known = await payer!.trackPayment(
 						Buffer.from(record.paymentHashHex, 'hex')
 					);
 					const tip = await chain.currentHeight();
@@ -539,8 +593,8 @@ export class ReverseSwapClient {
 	}
 
 	/**
-	 * Watch every swap this client drives: one call per persisted state
-	 * change, with the new record. Returns the unsubscribe.
+	 * Watch persisted state changes and first external funding, which can
+	 * leave a swap in PAYING until confirmation. Returns the unsubscribe.
 	 */
 	onChange(cb: (change: IReverseSwapChange) => void): () => void {
 		this.listeners.add(cb);

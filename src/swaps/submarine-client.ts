@@ -59,11 +59,19 @@ export interface ISubmarineSwapCreateParams {
 	/** On-chain amount to lock (sat); the invoice is this minus the fee. */
 	amountSat: Sats;
 	/**
-	 * A bolt11 of the host's own node for the quoted invoice amount. The
+	 * A BOLT 11 invoice for the quoted invoice amount. The
 	 * fee may include up to submarineFeeSlackSat in whole satoshis.
-	 * Omitted, the payer mints one.
+	 * By default the host's node must own it, or mints one if omitted.
 	 */
 	invoice?: string;
+	/**
+	 * Use a fresh, unpaid invoice from a separate receiving wallet, with
+	 * explicit refundDestinationScript and manual on-chain funding. Never
+	 * reuse an invoice or share its preimage. There is no node lookup:
+	 * the provider's claim is observable, receipt by the payee is not.
+	 * A refund requires manual confirmation that no payment is in flight.
+	 */
+	externalInvoice?: boolean;
 	/** The most to give up below the amount (sat); default 3% plus 1000. */
 	maxTotalFeeSat?: Sats;
 	/** 32-byte refund private key; random unless given. Refused with `swaps.secrets`. */
@@ -98,10 +106,13 @@ export class SubmarineSwapClient {
 		this.store = new SubmarineSwapStore(options.storage ?? new MemoryStorage());
 	}
 
-	private deps(): { payer: ISwapInvoiceSource; chain: ISwapChain } {
+	private deps(external: boolean): {
+		payer?: ISwapInvoiceSource;
+		chain: ISwapChain;
+	} {
 		const source = this.options.invoiceSource ?? this.options.payer;
 		const missing = [
-			!source?.lookupInvoice
+			!external && !source?.lookupInvoice
 				? 'an invoiceSource or payer with lookupInvoice (LndPayer, ClnPayer or your own ISwapInvoiceSource)'
 				: null,
 			!this.options.chain
@@ -114,7 +125,10 @@ export class SubmarineSwapClient {
 				'not_configured'
 			);
 		}
-		return { payer: source as ISwapInvoiceSource, chain: this.options.chain! };
+		return {
+			payer: external ? undefined : (source as ISwapInvoiceSource),
+			chain: this.options.chain!
+		};
 	}
 
 	private wrap(record: ISubmarineSwapRecord): SubmarineSwap {
@@ -126,11 +140,12 @@ export class SubmarineSwapClient {
 		}
 		const existing = this.live.get(record.swapIdHex);
 		if (existing) return existing;
-		const { payer, chain } = this.deps();
+		const external = record.invoiceSource === 'external';
+		const { payer, chain } = this.deps(external);
 		const swap = new SubmarineSwap(record, {
 			link: this.options.link,
 			payer,
-			funder: this.options.funder,
+			funder: external ? undefined : this.options.funder,
 			chain,
 			store: this.store,
 			policy: this.policy,
@@ -167,7 +182,26 @@ export class SubmarineSwapClient {
 		params: ISubmarineSwapCreateParams
 	): Promise<SubmarineSwap> {
 		const peer = assertPubkeyHex(providerPubkeyHex, 'provider pubkey');
-		const { payer, chain } = this.deps();
+		if (
+			params.externalInvoice !== undefined &&
+			typeof params.externalInvoice !== 'boolean'
+		) {
+			throw new SwapError('externalInvoice must be a boolean', 'policy');
+		}
+		const external = params.externalInvoice === true;
+		const { payer, chain } = this.deps(external);
+		if (external && !params.invoice) {
+			throw new SwapError(
+				'external payment requires a supplied invoice',
+				'invoice'
+			);
+		}
+		if (external && !params.refundDestinationScript) {
+			throw new SwapError(
+				'external payment requires a refund destination',
+				'destination'
+			);
+		}
 		const secrets = this.options.secrets;
 		if (this.options.refuseEphemeralStorage ?? !this.options.storage) {
 			throw new EphemeralStorageError(
@@ -281,7 +315,7 @@ export class SubmarineSwapClient {
 			destination = assertNativeSegwit(params.refundDestinationScript);
 		} else if (this.options.destination) {
 			destination = assertNativeSegwit(await this.options.destination());
-		} else if (payer.newDestinationScript) {
+		} else if (payer?.newDestinationScript) {
 			destination = assertNativeSegwit(await payer.newDestinationScript());
 		} else {
 			throw new SwapError(
@@ -317,19 +351,21 @@ export class SubmarineSwapClient {
 					'state'
 				);
 			}
-			const known = await payer.lookupInvoice(decoded.paymentHash);
-			if (known.state !== 'open') {
-				throw new SwapError(
-					`the node reports the invoice as ${known.state}; only an open invoice of this node can be swapped`,
-					'invoice'
-				);
+			if (!external) {
+				const known = await payer!.lookupInvoice(decoded.paymentHash);
+				if (known.state !== 'open') {
+					throw new SwapError(
+						`the node reports the invoice as ${known.state}; only an open invoice of this node can be swapped`,
+						'invoice'
+					);
+				}
 			}
 			bolt11 = params.invoice!;
 			paymentHash = decoded.paymentHash;
 			invoiceFinalCltv = decoded.minFinalCltvExpiry;
-			invoiceSource = 'supplied';
+			invoiceSource = external ? 'external' : 'supplied';
 		} else {
-			if (!payer.createInvoice) {
+			if (!payer?.createInvoice) {
 				throw new SwapError(
 					'the invoice source must implement createInvoice or receive a supplied invoice',
 					'not_configured'
@@ -467,6 +503,7 @@ export class SubmarineSwapClient {
 			invoiceExpiresAt: terms.invoiceExpiresAt,
 			invoiceFinalCltv: terms.invoiceMinFinalCltv,
 			invoiceSource,
+			...(external ? { minInvoiceExpirySeconds: q.invoiceExpirySeconds } : {}),
 			providerFundingConfirmations: terms.fundingConfirmations,
 			providerExpiresAt: terms.expiresAt,
 			paymentCeilingHeight: terms.paymentCeilingHeight,
@@ -550,8 +587,21 @@ export class SubmarineSwapClient {
 				if (now.state === 'CREATED' && !now.funding) {
 					if (now.fundingAttempt) {
 						report.fundingUnknown.push(swap);
-					} else {
-						const tip = await this.deps().chain.currentHeight();
+					} else if (
+						now.invoiceSource === 'external' &&
+						!now.externalDepositSeen
+					) {
+						// A deposit may still arrive after the offer expires. Keep
+						// watching, but never prompt for a late or second payment.
+						try {
+							await swap.checkExternalFunding();
+							report.needsFunding.push(swap);
+						} catch (err) {
+							if (!(err instanceof SwapError) || err.code !== 'deadline')
+								throw err;
+						}
+					} else if (now.invoiceSource !== 'external') {
+						const tip = await this.deps(false).chain.currentHeight();
 						if (tip > now.refundHeight) {
 							swap.markCancelled();
 							report.terminal++;

@@ -1,6 +1,6 @@
 /**
  * beignet's REAL submarine provider engine on a real Noise listener, with
- * roux's client connected to it over loopback TCP: the provider runs on
+ * roux's client connected over loopback TCP or WebSocket. The provider runs on
  * beignet's source tree with its test fakes for the chain and the funding
  * wallet, and the Lightning rail between them is one in-memory invoice
  * registry. Shared by the submarine engine wire test and roux-boltzd's.
@@ -8,7 +8,8 @@
 import crypto from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
 import { invoice as beignetInvoice } from 'beignet/lightning';
-import { BeignetClient, MemoryStorage, NoisePeerLink } from '../../src';
+import type { BeignetClient } from '../../src';
+import { connectEngineClient, EngineClient } from './engine-client';
 import {
 	ISwapChain,
 	ISwapChainOutput,
@@ -290,17 +291,25 @@ export class RailFunder implements ISwapFunder {
 	}
 }
 
-export interface IWireScene {
+export interface IWireScene<T extends EngineClient = BeignetClient> {
 	peer: Awaited<ReturnType<typeof listeningPeer>>;
 	chain: FakeSwapChain;
 	rail: Rail;
 	ledger: SwapLedger;
 	engine: SubmarineSwapProvider;
 	events: string[];
-	client: BeignetClient;
+	client: T;
 }
 
-export async function wireScene(label: string): Promise<IWireScene> {
+export async function wireScene(label: string): Promise<IWireScene>;
+export async function wireScene(
+	label: string,
+	browser: boolean
+): Promise<IWireScene<EngineClient>>;
+export async function wireScene(
+	label: string,
+	browser = false
+): Promise<IWireScene<EngineClient>> {
 	const providerKey = sha(`submarine-engine-wire-${label}`);
 	const peer = await listeningPeer(providerKey);
 	const chain = new FakeSwapChain();
@@ -368,29 +377,33 @@ export async function wireScene(label: string): Promise<IWireScene> {
 		engine.on(evt, () => events.push(evt));
 	}
 	await engine.start();
-	const client = new BeignetClient({
-		link: new NoisePeerLink({ network: 'regtest' }),
-		network: 'regtest',
-		storage: new MemoryStorage(),
-		swaps: {
-			payer: new RailPayer(rail),
-			funder: new RailFunder(wallet, chain),
-			chain: new ClientChainView(chain),
-			policy: {
-				statusPollMs: 0,
-				chainPollMs: 20,
-				minRefundDeltaBlocks: 30,
-				claimSafetyBlocks: 6,
-				routeBudgetBlocks: 6,
-				invoiceFinalCltvBlocks: 40
-			}
-		}
-	});
-	await client.connect(`${peer.idHex}@127.0.0.1:${peer.port}`);
-	return { peer, chain, rail, ledger, engine, events, client };
+	try {
+		const client = await connectEngineClient(
+			peer,
+			{
+				payer: new RailPayer(rail),
+				funder: new RailFunder(wallet, chain),
+				chain: new ClientChainView(chain),
+				policy: {
+					statusPollMs: 0,
+					chainPollMs: 20,
+					minRefundDeltaBlocks: 30,
+					claimSafetyBlocks: 6,
+					routeBudgetBlocks: 6,
+					invoiceFinalCltvBlocks: 40
+				}
+			},
+			browser
+		);
+		return { peer, chain, rail, ledger, engine, events, client };
+	} catch (error) {
+		engine.stop();
+		peer.pm.destroy();
+		throw error;
+	}
 }
 
-export async function teardown(s: IWireScene): Promise<void> {
+export async function teardown(s: IWireScene<EngineClient>): Promise<void> {
 	await s.client.close();
 	s.engine.stop();
 	s.peer.pm.destroy();

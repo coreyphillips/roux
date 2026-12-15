@@ -1,7 +1,7 @@
 /**
  * roux's reverse swap client against beignet's REAL provider engine over
- * a real Noise connection on loopback TCP: the client side runs on the
- * published `beignet/lightning` build, the provider side on beignet's
+ * a real Noise connection on loopback TCP or WebSocket. The client runs
+ * on the Node or browser SDK, the provider side on beignet's
  * source tree with its own test fakes for the chain, the hold invoice and
  * the funding wallet. They share nothing but the wire and the fake chain,
  * which is the point.
@@ -11,7 +11,12 @@ import { expect } from 'chai';
 import crypto from 'crypto';
 import * as bitcoin from 'bitcoinjs-lib';
 import { invoice as beignetInvoice } from 'beignet/lightning';
-import { BeignetClient, MemoryStorage, NoisePeerLink } from '../../src';
+import {
+	browserWire,
+	connectEngineClient,
+	EngineClient,
+	transportLabel
+} from '../swaps/engine-client';
 import {
 	ISwapChain,
 	ISwapChainOutput,
@@ -167,7 +172,7 @@ class HoldPayer implements ISwapLightningPayer {
 	}
 }
 
-describe("reverse swap: roux against beignet's real provider engine over Noise TCP", function () {
+describe(`reverse swap: roux against beignet's real provider engine over Noise ${transportLabel}`, function () {
 	this.timeout(60_000);
 
 	it('quotes, creates, pays, claims from the mempool and the engine settles on the preimage', async function () {
@@ -238,20 +243,17 @@ describe("reverse swap: roux against beignet's real provider engine over Noise T
 		}
 		await engine.start();
 
-		const link = new NoisePeerLink({ network: 'regtest' });
-		const payer = new HoldPayer(holds, chain);
-		const client = new BeignetClient({
-			link,
-			network: 'regtest',
-			storage: new MemoryStorage(),
-			swaps: {
-				payer,
-				chain: new ClientChainView(chain),
-				policy: { statusPollMs: 0, chainPollMs: 20, minRefundDeltaBlocks: 30 }
-			}
-		});
+		let client: EngineClient | undefined;
 		try {
-			await client.connect(`${peer.idHex}@127.0.0.1:${peer.port}`);
+			client = await connectEngineClient(
+				peer,
+				{
+					payer: new HoldPayer(holds, chain),
+					chain: new ClientChainView(chain),
+					policy: { statusPollMs: 0, chainPollMs: 20, minRefundDeltaBlocks: 30 }
+				},
+				browserWire
+			);
 			const quote = await client.swaps.quote(peer.idHex, {
 				direction: 'reverse',
 				amountSat: 100_000
@@ -305,7 +307,7 @@ describe("reverse swap: roux against beignet's real provider engine over Noise T
 				'swap:settled'
 			]);
 		} finally {
-			await client.close();
+			await client?.close();
 			engine.stop();
 			peer.pm.destroy();
 		}

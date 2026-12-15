@@ -1,13 +1,13 @@
 # Roux
 
-Add Bitcoin swaps to a Node.js or TypeScript application. Roux connects your wallet to a Beignet liquidity provider, verifies the swap contract and follows the payment through settlement, claim or refund. LND and Core Lightning adapters are included.
+Add Bitcoin swaps to a browser or Node.js application. Roux connects your wallet to a Beignet liquidity provider, verifies the swap contract and follows the payment through settlement, claim or refund. LND and Core Lightning adapters are included.
 
 | What your user wants | SDK | Runnable examples |
 | --- | --- | --- |
 | Pay with Lightning and receive on-chain bitcoin | `client.swaps.reverse` | [LND](example/README.md#lnd-lightning-to-on-chain-reverse-swap) · [Core Lightning](example/README.md#cln-lightning-to-on-chain-reverse-swap) |
 | Spend on-chain bitcoin and receive Lightning | `client.swaps.submarine` | [LND](example/README.md#lnd-on-chain-to-lightning-submarine-swap) · [Core Lightning](example/README.md#cln-on-chain-to-lightning-submarine-swap) |
 
-[Get a quote](#get-a-swap-quote) · [Run a swap](#integrate-a-swap) · [Recover a swap](#recover-a-swap) · [Bring your own wallet](#bring-your-own-wallet) · [Use gRPC](#switching-from-boltz-client)
+[Browser SDK](#browser-sdk) · [Get a quote](#get-a-swap-quote) · [Run a swap](#integrate-a-swap) · [Recover a swap](#recover-a-swap) · [Bring your own wallet](#bring-your-own-wallet) · [Use gRPC](#switching-from-boltz-client)
 
 ## Install
 
@@ -18,6 +18,38 @@ npm install github:coreyphillips/roux
 ```
 
 Use Node 22 from 22.23.4, Node 24 from 24.22.1, or Node 26.12.1 and later. Both `import` and `require` work. TypeScript projects using Beignet 0.46.2 may need `skipLibCheck: true` for its Electrum declarations.
+
+## Browser SDK
+
+[Try Roux Web](https://coreyphillips.github.io/roux-web/) or import `roux/browser` in a modern ESM app. The browser entry bundles Beignet's BOLT 8 transport and swap protocol with a separate crypto provider and a local Buffer implementation. It leaves the Node exports and globals unchanged. Browser peers accept `pubkey@wss://host/path` or a complete Iroh pairing URI with an HTTPS relay hint. An insecure WebSocket is limited to loopback on regtest. Iroh loads WebAssembly on first use and communicates through the specified relay. For Vite, use [this configuration](https://github.com/coreyphillips/roux-web/blob/main/web/vite.config.mjs) with `vite-plugin-wasm`.
+
+```js
+import { BrowserPeerLink, SwapClient, parseNodeUri } from 'roux/browser';
+
+export async function getQuote(provider, network = 'mainnet') {
+  const peer = parseNodeUri(provider);
+  const link = new BrowserPeerLink({ network });
+  const swaps = new SwapClient({ link, network, refuseEphemeralStorage: true });
+  try {
+    await link.connectNode(peer);
+    return await swaps.quote(peer.pubkeyHex, {
+      direction: 'reverse', amountSat: 100_000n
+    });
+  } finally {
+    await swaps.stop();
+    await link.close();
+  }
+}
+```
+
+For live swaps, see the [browser wallet integration](https://github.com/coreyphillips/roux-web/blob/main/web/browserEngine.ts). Use HTTPS on a dedicated, trusted origin. Start on regtest.
+
+1. Create `EsploraChain(url, network)` and call `verifyNetwork()`. The adapter checks transaction bytes and outpoints. You trust the selected Esplora server for chain membership and confirmation depth.
+2. Create `BrowserLndWallet({ url, network, macaroonHex })` and call `connect()` to verify the network and obtain the Lightning node ID. Both APIs must permit your exact origin via CORS. Send a narrowly scoped macaroon only to your own trusted node.
+3. Create or open a `BrowserVault` with a unique passphrase, network, node ID and provider public key. Use its `peerKey()` for the link and pass the vault as `storage` to `SwapClient` with the chain and wallet as `payer`, `invoiceSource` and `funder`. Omit `refuseEphemeralStorage` when passing the vault directly to `SwapClient`. Custom adapters should use the `Buffer` exported by `roux/browser`.
+4. Review and back up the verified contract before payment. Keep the tab running for monitoring, claims and refunds. Save current encrypted backups with `exportBackup()`. Restore only to an empty profile with the original binding, and retire any prior writer. Web Locks only coordinate tabs in the same browser profile and origin. Stop the swap client before closing the link, wallet, chain and vault.
+
+The vault uses PBKDF2-SHA256 and AES-256-GCM-SIV to protect persisted records. Anyone who can run code on the origin can access an unlocked session. Browser data can be evicted and a stale backup can miss a payment. Check the wallet and chain before retrying.
 
 ## Get a swap quote
 
@@ -284,6 +316,7 @@ Tests use Beignet source fixtures. Build a separate Beignet checkout at the lock
 
 ```sh
 npm run tsc:check:tests
+npm run test:browser
 npm test -- --grep '\(docker\)' --invert
 ```
 

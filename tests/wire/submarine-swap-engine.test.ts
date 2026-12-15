@@ -1,7 +1,7 @@
 /**
  * roux's submarine swap client against beignet's REAL provider engine
- * over a real Noise connection on loopback TCP: the client side runs on the
- * published `beignet/lightning` build, the provider side on beignet's
+ * over a real Noise connection on loopback TCP or WebSocket. The client
+ * runs on the Node or browser SDK, the provider side on beignet's
  * source tree with its test fakes for the chain and the funding wallet. The
  * Lightning rail between them is one in-memory invoice registry: the
  * client's node mints and settles invoices there, the provider's payment
@@ -11,13 +11,14 @@
 import { expect } from 'chai';
 import * as bitcoin from 'bitcoinjs-lib';
 import { waitFor } from '../helpers';
+import { browserWire, transportLabel } from '../swaps/engine-client';
 import { teardown, wireScene } from '../swaps/submarine-engine-harness';
 
-describe("submarine swap: roux against beignet's real provider engine over Noise TCP", function () {
+describe(`submarine swap: roux against beignet's real provider engine over Noise ${transportLabel}`, function () {
 	this.timeout(60_000);
 
 	it('quotes, creates, funds, the engine pays under the ceiling and claims, the client settles', async function () {
-		const s = await wireScene('settle');
+		const s = await wireScene('settle', browserWire);
 		try {
 			const quote = await s.client.swaps.quote(s.peer.idHex, {
 				direction: 'submarine',
@@ -85,7 +86,7 @@ describe("submarine swap: roux against beignet's real provider engine over Noise
 	});
 
 	it('the engine cannot pay: PAYMENT_FAILED with no claim, and the client refunds after the height', async function () {
-		const s = await wireScene('refund');
+		const s = await wireScene('refund', browserWire);
 		s.rail.refuse = true;
 		try {
 			const swap = await s.client.swaps.submarine.create(s.peer.idHex, {

@@ -46,6 +46,7 @@ import { inlineReverseSwapSecrets, reverseSwapSecrets } from './secrets';
 import { isClaimWitness, isRefundWitness, verifyFundingOutput } from './verify';
 import {
 	IReverseSwapChange,
+	IReverseSwapClaimAttempt,
 	IReverseSwapRecord,
 	ISwapChain,
 	ISwapClientPolicy,
@@ -822,27 +823,13 @@ export class ReverseSwap {
 		if (spender && ours.has(spender)) {
 			const attempt = this.rec.claim!.attempts.find(
 				(a) => a.txidHex === spender
+			)!;
+			const confs = await this.deps.chain.confirmations(
+				spender,
+				attempt.broadcastHeight
 			);
-			const confs =
-				(await this.deps.chain.confirmations(
-					spender,
-					attempt?.broadcastHeight
-				)) ?? 0;
-			if (confs >= 1) {
-				this.persist({
-					state: 'CLAIMED',
-					claim: {
-						...this.rec.claim!,
-						confirmedTxidHex: spender,
-						confirmedHeight: tip - confs + 1
-					},
-					resolution: { kind: 'claim', txidHex: spender }
-				});
-				this.deps.log('swap_claimed', {
-					swapId: this.rec.swapIdHex,
-					txid: spender
-				});
-			}
+			if (confs !== null && confs >= 1)
+				await this.confirmClaim(attempt, tip, confs);
 			return;
 		}
 		if (spender) {
@@ -1168,6 +1155,38 @@ export class ReverseSwap {
 		this.persist({ claim: { ...claim, attempts }, lastError: undefined });
 	}
 
+	private async confirmClaim(
+		attempt: IReverseSwapClaimAttempt,
+		tip: number,
+		depth: number
+	): Promise<void> {
+		// A block can arrive between the tip and depth reads in either order.
+		// Only derive the claim height from a depth measured at a stable tip.
+		const { chain } = this.deps;
+		const { txidHex, broadcastHeight } = attempt;
+		const current = await chain.currentHeight();
+		if (current !== tip) {
+			const fresh = await chain.confirmations(txidHex, broadcastHeight);
+			if (
+				fresh === null ||
+				fresh < 1 ||
+				(await chain.currentHeight()) !== current
+			)
+				return;
+			depth = fresh;
+		}
+		this.persist({
+			state: 'CLAIMED',
+			claim: {
+				...this.rec.claim!,
+				confirmedTxidHex: txidHex,
+				confirmedHeight: current - depth + 1
+			},
+			resolution: { kind: 'claim', txidHex }
+		});
+		this.deps.log('swap_claimed', { swapId: this.swapIdHex, txid: txidHex });
+	}
+
 	private async followClaim(tip: number): Promise<void> {
 		const attempts = this.rec.claim?.attempts ?? [];
 		let latestSeen = false;
@@ -1186,19 +1205,7 @@ export class ReverseSwap {
 				this.markBroadcast(a.txidHex, tip);
 			}
 			if (confs !== null && confs >= 1) {
-				this.persist({
-					state: 'CLAIMED',
-					claim: {
-						...this.rec.claim!,
-						confirmedTxidHex: a.txidHex,
-						confirmedHeight: tip - confs + 1
-					},
-					resolution: { kind: 'claim', txidHex: a.txidHex }
-				});
-				this.deps.log('swap_claimed', {
-					swapId: this.rec.swapIdHex,
-					txid: a.txidHex
-				});
+				await this.confirmClaim(a, tip, confs);
 				return;
 			}
 		}

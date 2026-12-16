@@ -125,6 +125,28 @@ describe('Reverse swap settlement before claim confirmation', () => {
 		expect(swap.record().providerSettlement).to.be.undefined;
 	});
 
+	it('records the correct claim block when a block arrives during a chain check', async () => {
+		for (const beforeRead of [true, false]) {
+			const { chain, swap } = await fixture();
+			await swap.tick();
+			const claim = swap.record().claim!.attempts[0].txidHex;
+			const expected = chain.height + 1;
+			if (!beforeRead) chain.mine();
+			const confirmations = chain.confirmations.bind(chain);
+			chain.confirmations = async (id): Promise<number | null> => {
+				if (id !== claim) return confirmations(id);
+				chain.confirmations = confirmations;
+				if (beforeRead) chain.mine();
+				const depth = await confirmations(id);
+				if (!beforeRead) chain.mine();
+				return depth;
+			};
+			await swap.tick();
+			expect(swap.state).to.equal('CLAIMED');
+			expect(swap.record().claim?.confirmedHeight).to.equal(expected);
+		}
+	});
+
 	it('releases an outstanding status listener when parked', async () => {
 		const { pair, swap } = await fixture();
 		await swap.tick();

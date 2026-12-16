@@ -593,8 +593,8 @@ export class ReverseSwapClient {
 	}
 
 	/**
-	 * Watch persisted state changes and first external funding, which can
-	 * leave a swap in PAYING until confirmation. Returns the unsubscribe.
+	 * Watch persisted progress, including wallet receipts and provider settlement
+	 * reports while a Bitcoin claim is still confirming. Returns the unsubscribe.
 	 */
 	onChange(cb: (change: IReverseSwapChange) => void): () => void {
 		this.listeners.add(cb);

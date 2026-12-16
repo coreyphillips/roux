@@ -17,7 +17,7 @@ Install from GitHub. The npm registry name `roux` belongs to a different project
 npm install github:coreyphillips/roux
 ```
 
-Use Node 22 from 22.23.4, Node 24 from 24.22.1, or Node 26.12.1 and later. Both `import` and `require` work. TypeScript projects using Beignet 0.46.2 may need `skipLibCheck: true` for its Electrum declarations.
+Use Node 22 from 22.23.4, Node 24 from 24.22.1, or Node 26.12.1 and later. Both `import` and `require` work. TypeScript projects using Beignet 0.47.0 may need `skipLibCheck: true` for its Electrum declarations.
 
 ## Browser SDK
 
@@ -48,7 +48,8 @@ export async function getQuote(provider, network = 'mainnet') {
 
 * **Lightning to Bitcoin.** Pass `externalPayment: true` and a native SegWit `destinationScript` to `swaps.reverse.create`. The first durable record is already watching for external payment. Monitor with `swap.run()`. Check the invoice and claim deadlines and save the encrypted backup before displaying `swap.record().bolt11`. The external payer may see a pending payment while the browser verifies the provider's funding, signs the claim and broadcasts it. Follow the claim state for completion.
 * **Bitcoin to Lightning.** Pass `externalInvoice: true`, a fresh fixed-amount BOLT 11 `invoice` from the recipient's own wallet, and a native SegWit `refundDestinationScript` to `swaps.submarine.create`. Use `submarineOnchainFor(invoiceSat, feeQuote, 0n)` from the browser entry to solve for a deposit that covers the invoice plus the quoted fee. Set the reviewed fee ceiling for either direction. Save a backup, call `await swap.checkExternalFunding()` and request the exact deposit once, in one output to `swap.record().htlcAddress`. Use `swap.run({ fund: false })` with a chain backend that discovers outputs. Never prompt for payment again after observing a deposit.
-* **Progress.** A reverse swap can keep Lightning pending while the funding transaction confirms. After the funding threshold, Roux publishes the claim. A provider watching the mempool can verify the claim and settle Lightning before the claim confirms. Check the payer wallet for settlement. For external swaps, change listeners also receive updates when the state name stays the same and confirmation height, broadcast receipt or errors change. A signed attempt with no `broadcastAt` or observed resolution is not proof of broadcast.
+* **Progress.** Roux waits for the required funding confirmations before publishing a reverse claim. A Beignet provider with [mempool monitoring](https://github.com/coreyphillips/beignet/pull/2245) can settle Lightning as soon as it validates that claim, before Bitcoin confirms the payout. Providers that scan on each block may take longer. Keep monitoring until `CLAIMED`. Treat a signed attempt as unpublished until you see `broadcastAt` or observe the claim on the network.
+* **Lightning settlement.** While the state is `CLAIM_BROADCAST`, watch `swaps.reverse.onChange` for updates. For external payers, `record.providerSettlement` means the authenticated provider reported `SETTLED` for this swap, funding output and a published claim. Check the sending wallet for the final result. A missing report is inconclusive. For connected payers, `record.payment?.preimageHex` is a verified payment receipt. The top-level `record.preimageHex` is the locally generated secret. Keep both private.
 * **Recovery.** Keep the browser open and awake. After reopening, call `swaps.reverse.resume({ run: true })` and `swaps.submarine.resume({ run: true })` and inspect both reports for errors. An external invoice cannot report pending or settled Lightning payments. A matching provider claim shows knowledge of the invoice secret. Check the receiving wallet for actual receipt. Only after the refund height, with the deposit still unspent and the user confirming there is no settled or pending payment, call `swap.refund({ allowUnknownInvoice: true })`. No automatic refund is attempted for external invoices.
 
 See the [offline payout experiment](docs/instant-swaps.md) for the constraints on pre-signed claims and generic Lightning wallets. This is research only.
@@ -115,7 +116,7 @@ A Tor-enabled LND or Core Lightning node can dial this onion address through its
 export BEIGNET_PROVIDER='025501f56b72e7b999443b836ae1bff4c6fff514943d3f6677302a9189949bd99c@ulyeemszaigzrvpjcjcby4ehibrvsuqi5sq4dmmew2urk2nse5f7spid.onion:9102'
 ```
 
-To run the standalone quote through a local Tor SOCKS5 proxy, use Beignet's socket factory when constructing the client in `quote.mjs`. Install `beignet@0.46.2` as a direct dependency if you import this helper.
+To run the standalone quote through a local Tor SOCKS5 proxy, use Beignet's socket factory when constructing the client in `quote.mjs`. Install `beignet@0.47.0` as a direct dependency if you import this helper.
 
 ```js
 import { transport } from 'beignet/lightning';
@@ -289,6 +290,8 @@ Compose a `BeignetClient` with your own peer link, durable storage and swap adap
 | Receive Lightning for a submarine swap | `swaps.invoiceSource` to look up your node's invoices, including held HTLCs. Implement `createInvoice` or pass an open BOLT 11 invoice from that node. Supply a native SegWit refund destination. |
 | Fund from an external wallet | Send the exact `onchainAmountSat` from `swap.record()` to its `htlcAddress` in one output. Once visible to the chain backend, call `attachFunding(txid, vout)` and `run({ fund: false })`. Implement `swaps.funder` to automate the send. |
 
+For quicker reverse swap updates, an optional `ISwapChain.watchOutput` can wake the monitor on script changes. `ElectrumChain` uses this when the backend provides `watchScriptHash`. Roux rechecks the chain on every notification and continues polling even if the subscription fails.
+
 Pass the adapters as `new BeignetClient({ network, link, storage, swaps: { chain, payer, invoiceSource, funder } })`. Include only those needed for your direction. Roux verifies the on-chain amount, script and confirmations before a reverse claim. Automatic submarine refunds wait for the refund height and a known invoice state with no settlement or held HTLCs. [Reverse swap lifecycle](src/swaps/reverse.ts) · [Submarine swap lifecycle](src/swaps/submarine.ts)
 
 ## Switching from boltz-client
@@ -325,10 +328,11 @@ For JIT on LND and CLN, the sender pays the channel opening fee through the invo
 
 From a Roux checkout, run `npm ci` to install dependencies and build. To test the packaged library in another app, run `npm pack` and install the resulting tarball there.
 
-Tests use Beignet source fixtures. Build a separate Beignet checkout at the lockfile version (`v0.46.2`) in `../beignet`, then run `npm run link:beignet` in Roux.
+Tests use Beignet source fixtures. Build a separate checkout of [Beignet with mempool notifications](https://github.com/coreyphillips/beignet/commit/071c1f43e4b31c6be8138b44866ebcb65090c7b0) in `../beignet`, then run `npm run link:beignet` in Roux. The published 0.47.0 client speaks the same status protocol. The provider needs the watcher and a chain backend that sends notifications for settlement between blocks.
 
 ```sh
 npm run tsc:check:tests
+npm run test:mempool
 npm run test:browser
 npm test -- --grep '\(docker\)' --invert
 ```

@@ -42,6 +42,19 @@ import {
 	HOLD_CANCEL_MARGIN
 } from '../../node_modules/beignet/tests/lightning/helpers/swap-harness';
 
+/** Deliver a script notification independently of the provider's block clock. */
+class WatchedChain extends FakeSwapChain {
+	readonly watches = new Map<string, () => void>();
+
+	async watchScriptHash(
+		hash: string,
+		changed: () => void
+	): Promise<() => void> {
+		this.watches.set(hash, changed);
+		return () => this.watches.delete(hash);
+	}
+}
+
 /** The client's chain view over the provider's fake chain. */
 class ClientChainView implements ISwapChain {
 	constructor(private readonly chain: FakeSwapChain) {}
@@ -180,10 +193,27 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 	it('claims after an external payment with no attached wallets', () =>
 		exercise(true));
 
-	async function exercise(external: boolean): Promise<void> {
+	// Requires the provider source with Beignet #2245. Opting in against an
+	// older engine must fail instead of silently exercising the block fallback.
+	const watched = process.env.ROUX_MEMPOOL_WIRE === '1' ? it : it.skip;
+	watched(
+		'settles a connected payer on a mempool notification between blocks',
+		() => exercise(false, new WatchedChain())
+	);
+	watched(
+		'settles an external payer on a mempool notification between blocks',
+		() => exercise(true, new WatchedChain())
+	);
+
+	async function exercise(
+		external: boolean,
+		chain = new FakeSwapChain()
+	): Promise<void> {
+		if (chain instanceof WatchedChain) {
+			expect(SwapChainResolver.prototype).to.have.property('watchOutput');
+		}
 		const providerKey = sha('swap-engine-wire-provider');
 		const peer = await listeningPeer(providerKey);
-		const chain = new FakeSwapChain();
 		chain.height = 5_000;
 		const holds = new FakeHolds(providerKey, () => chain.height);
 		const wallet = new FakeWallet();
@@ -294,8 +324,14 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 				10_000
 			);
 			expect(wallet.builds).to.have.length(1);
-			// One block confirms the funding; roux then claims.
 			const fundingTxid = ledger.list()[0].fundingTxid!;
+			await waitFor(
+				() => swap.record().funding?.txidHex === fundingTxid,
+				'client sees unconfirmed funding'
+			);
+			expect(swap.state).to.equal('PAYING');
+			expect(swap.record().claim).to.equal(undefined);
+			// The client still requires a block before revealing the preimage.
 			chain.height += 1;
 			chain.confirm(fundingTxid, chain.height);
 			await engine.onBlock(chain.height);
@@ -305,14 +341,70 @@ describe(`reverse swap: roux against beignet's real provider engine over Noise $
 				'claim broadcast',
 				10_000
 			);
-			// The claim is in the fake mempool: the engine settles from it.
-			await engine.onBlock(chain.height);
+			const claimTxid = swap.record().claim!.attempts[0].txidHex;
+			if (chain instanceof WatchedChain) {
+				const hash = computeScriptHash(
+					Buffer.from(swap.record().htlcOutputScriptHex, 'hex')
+				);
+				expect([...chain.watches.keys()]).to.deep.equal([hash]);
+				expect(ledger.list()[0].state).to.equal('FUNDED');
+				expect(holds.settled).to.be.empty;
+				expect(swap.record().providerSettlement).to.equal(undefined);
+				expect(await chain.getScriptHashHistory(hash)).to.deep.include({
+					txid: claimTxid,
+					height: 0
+				});
+				// No block tick or confirmation. Duplicate hints must settle once.
+				const notify = chain.watches.get(hash)!;
+				notify();
+				notify();
+				await waitFor(
+					() => ledger.list()[0].state === 'SETTLED',
+					'mempool settlement'
+				);
+				expect(chain.watches.size).to.equal(0);
+				if (payment) {
+					const result = await payment;
+					expect(result.status).to.equal('succeeded');
+					expect(result.preimage?.toString('hex')).to.equal(
+						swap.record().preimageHex
+					);
+					swap.poke();
+					await waitFor(
+						() => swap.record().providerSettlement?.claimTxidHex === claimTxid,
+						'provider settlement report for this claim'
+					);
+					expect(swap.record().providerSettlement?.reportedAt).to.be.a(
+						'number'
+					);
+					// No wallet is connected to report a payment receipt.
+					expect(swap.record().payment?.preimageHex).to.equal(undefined);
+				} else {
+					await waitFor(
+						() =>
+							swap.record().payment?.preimageHex === swap.record().preimageHex,
+						'connected payer settlement'
+					);
+					expect(swap.record().payment?.status).to.equal('succeeded');
+					expect(swap.record().providerSettlement).to.equal(undefined);
+				}
+				expect(chain.height).to.equal(5_001);
+				expect(swap.state).to.equal('CLAIM_BROADCAST');
+			} else {
+				// A provider without notifications still scans the mempool on a tick.
+				await engine.onBlock(chain.height);
+			}
 			expect(ledger.list()[0].state).to.equal('SETTLED');
+			expect(ledger.list()[0].resolution).to.include({
+				kind: 'claim',
+				txid: claimTxid,
+				confirmations: 0
+			});
 			expect(ledger.list()[0].preimageHex).to.equal(swap.record().preimageHex);
 			expect(holds.settled).to.have.length(1);
 			// Then the claim confirms and roux finishes.
 			chain.height += 1;
-			chain.confirm(swap.record().claim!.attempts[0].txidHex, chain.height);
+			chain.confirm(claimTxid, chain.height);
 			swap.poke();
 			const final = await done;
 			expect(final.state).to.equal('CLAIMED');

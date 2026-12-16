@@ -728,6 +728,43 @@ describe('ElectrumChain', function () {
 		return { backend: b, funding, spend, history };
 	}
 
+	it('watches the Electrum script hash and releases only this output listener', async function () {
+		const { backend: b, funding, history } = backend(true);
+		const callbacks = new Set<() => void>();
+		const watched = {
+			...b,
+			async watchScriptHash(
+				hash: string,
+				onChange: () => void
+			): Promise<() => void> {
+				expect(this).to.equal(watched);
+				expect(history.has(hash)).to.equal(true);
+				callbacks.add(onChange);
+				return () => {
+					callbacks.delete(onChange);
+				};
+			}
+		};
+		const chain = new ElectrumChain(watched);
+		const events: string[] = [];
+		const script = funding.outs[0].script;
+		const offA = await chain.watchOutput!(script, () => events.push('a'));
+		const offB = await chain.watchOutput!(script, () => events.push('b'));
+		for (const cb of callbacks) cb();
+		offA();
+		for (const cb of callbacks) cb();
+		offB();
+		expect(events).to.deep.equal(['a', 'b', 'b']);
+		expect(callbacks.size).to.equal(0);
+	});
+
+	it('leaves output watches unavailable on a polling-only backend', async function () {
+		const { backend: b, funding } = backend(true);
+		const chain = new ElectrumChain(b);
+		expect(chain.watchOutput).to.equal(undefined);
+		expect(await chain.confirmations(funding.getId())).to.equal(11);
+	});
+
 	it('retries failed subscriptions and follows a decreasing tip', async function () {
 		const { backend: b, funding } = backend(true);
 		let attempts = 0;

@@ -161,9 +161,11 @@ describe('BeignetClient records and lifecycle', function () {
 			}
 		});
 		const changes: string[] = [];
-		const off = client.swaps.reverse.onChange((c) =>
-			changes.push(`${c.from}>${c.to}`)
-		);
+		const off = client.swaps.reverse.onChange((c) => {
+			const published =
+				c.record.claim?.attempts.at(-1)?.broadcastAt !== undefined;
+			changes.push(`${c.from}>${c.to}${published ? ':published' : ''}`);
+		});
 		const swap = await client.swaps.reverse.create(provider.id, {
 			amountSat: 100_000
 		});
@@ -174,7 +176,8 @@ describe('BeignetClient records and lifecycle', function () {
 		expect(changes).to.deep.equal([
 			'CREATED>PAYING',
 			'PAYING>FUNDED',
-			'FUNDED>CLAIM_BROADCAST'
+			'FUNDED>CLAIM_BROADCAST',
+			'CLAIM_BROADCAST>CLAIM_BROADCAST:published'
 		]);
 		off();
 		// A slow chain read holds a pass open; close() returns after it.
@@ -197,7 +200,7 @@ describe('BeignetClient records and lifecycle', function () {
 		await closing;
 		expect(closed).to.equal(true);
 		await running;
-		expect(changes).to.have.length(3);
+		expect(changes).to.have.length(4);
 	});
 
 	it('the setup helpers wire one node as link, wallet and payer without contacting it', function () {

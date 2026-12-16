@@ -155,6 +155,8 @@ export interface ISwapFundingCandidate {
 
 export interface ISwapChain {
 	currentHeight(): Promise<number>;
+	/** Optional script notifications. Re-read the chain to verify every change. */
+	watchOutput?(outputScript: Buffer, onChange: () => void): Promise<() => void>;
 	/** Raw bytes, or null when unknown to this source. A height hint helps a pruned Core. */
 	getTransaction(txidHex: string, heightHint?: number): Promise<Buffer | null>;
 	/** The outpoint while UNSPENT (gettxout semantics); null once spent or unknown. */
@@ -379,6 +381,8 @@ export interface IReverseSwapRecord {
 	providerFundingConfirmations: number;
 	destinationScriptHex: string;
 	state: ReverseSwapState;
+	/** Advisory for external payers. Only the sending wallet can confirm payment. */
+	providerSettlement?: { claimTxidHex: string; reportedAt: number };
 	payment?: {
 		startedAt: number;
 		status: ISwapPaymentStatus['status'];

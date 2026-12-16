@@ -80,6 +80,7 @@ export interface IReverseSwapStatus {
 export class ReverseSwap {
 	private rec: IReverseSwapRecord;
 	private lastStatusPollAt = 0;
+	private settlementCheck?: AbortController;
 	private checkedHistory = false;
 	private stopped = false;
 	private running: Promise<IReverseSwapRecord> | null = null;
@@ -137,15 +138,21 @@ export class ReverseSwap {
 			};
 		}
 		this.rec = this.deps.store.update(this.rec, patch);
+		if (this.rec.state !== 'CLAIM_BROADCAST' || !this.rec.funding) {
+			this.settlementCheck?.abort();
+		}
 		if (
 			this.deps.notify &&
 			(this.rec.state !== from ||
 				this.rec.payment?.fundingSeen !== seen ||
+				previous.payment?.preimageHex !== this.rec.payment?.preimageHex ||
+				previous.providerSettlement?.claimTxidHex !==
+					this.rec.providerSettlement?.claimTxidHex ||
+				previous.claim?.attempts.at(-1)?.broadcastAt !==
+					this.rec.claim?.attempts.at(-1)?.broadcastAt ||
 				(this.rec.payment?.external &&
 					(previous.funding?.confirmedHeight !==
 						this.rec.funding?.confirmedHeight ||
-						previous.claim?.attempts.at(-1)?.broadcastAt !==
-							this.rec.claim?.attempts.at(-1)?.broadcastAt ||
 						previous.lastError !== this.rec.lastError)))
 		) {
 			try {
@@ -378,7 +385,7 @@ export class ReverseSwap {
 	/** Ask the node about the payment while it is not yet terminal. */
 	private async refreshPayment(): Promise<void> {
 		const known = this.rec.payment?.status;
-		if (known === 'succeeded' || known === 'failed') return;
+		if (this.rec.payment?.preimageHex || known === 'failed') return;
 		if (this.rec.state === 'CREATED' || this.rec.payment?.external) return;
 		try {
 			const status = await this.payer().trackPayment(
@@ -394,7 +401,13 @@ export class ReverseSwap {
 	}
 
 	private recordPayment(status: ISwapPaymentStatus): void {
-		if (status.status === 'unknown') return;
+		// An older trackPayment result can arrive after payInvoice delivered a receipt.
+		if (
+			status.status === 'unknown' ||
+			this.rec.payment?.external ||
+			this.rec.payment?.preimageHex
+		)
+			return;
 		const current = this.rec.payment ?? {
 			startedAt: Date.now(),
 			status: 'pending' as const
@@ -407,12 +420,16 @@ export class ReverseSwap {
 				this.rec.paymentHashHex
 				? status.preimage.toString('hex')
 				: undefined;
+		if (status.status === 'succeeded' && status.preimage && !receipt) return;
+		if (current.status === 'succeeded' && !receipt) return;
 		this.persist({
 			payment: {
 				...current,
 				status: status.status,
 				preimageHex: receipt ?? current.preimageHex,
-				failureReason: status.failureReason ?? current.failureReason
+				failureReason: receipt
+					? undefined
+					: status.failureReason ?? current.failureReason
 			}
 		});
 	}
@@ -420,9 +437,11 @@ export class ReverseSwap {
 	/** One reconciliation pass. Deterministic; run() loops it on timers. */
 	tick(): Promise<void> {
 		if (this.ticking) return this.ticking;
-		this.ticking = this.tickOnce().finally(() => {
-			this.ticking = null;
-		});
+		this.ticking = this.tickOnce()
+			.then(() => this.checkProviderSettlement())
+			.finally(() => {
+				this.ticking = null;
+			});
 		return this.ticking;
 	}
 
@@ -474,14 +493,72 @@ export class ReverseSwap {
 		}
 	}
 
-	private async pollStatus(): Promise<swaps.ISwapStatus | null> {
+	/**
+	 * External payers have no wallet RPC. Ask the authenticated peer for a
+	 * report without holding up confirmation checks, fee bumps or shutdown.
+	 * CLAIMED alone means the provider knows the secret, not that it released
+	 * the hold. Even SETTLED is advisory and cannot advance the Bitcoin state.
+	 */
+	private checkProviderSettlement(): void {
+		const { funding, payment, providerSettlement, state } = this.rec;
+		if (
+			this.stopped ||
+			this.settlementCheck ||
+			providerSettlement ||
+			!payment?.external ||
+			state !== 'CLAIM_BROADCAST' ||
+			!funding ||
+			!this.claimPublished() ||
+			!this.deps.link.isPeerConnected(this.rec.providerNodeIdHex)
+		)
+			return;
+
+		const check = new AbortController();
+		this.settlementCheck = check;
+		void this.pollStatus(check.signal)
+			.then((status) => {
+				const txid = status?.resolutionTxid?.toString('hex');
+				if (
+					check.signal.aborted ||
+					this.rec.state !== 'CLAIM_BROADCAST' ||
+					this.rec.funding?.txidHex !== funding.txidHex ||
+					this.rec.funding.vout !== funding.vout ||
+					!status?.found ||
+					status.state !== swaps.SwapWireState.SETTLED ||
+					status.resolutionKind !== swaps.SwapWireResolutionKind.CLAIM ||
+					!txid ||
+					status.fundingTxid?.toString('hex') !== funding.txidHex ||
+					status.fundingVout !== funding.vout ||
+					!this.rec.claim?.attempts.some(
+						(a) => a.txidHex === txid && a.broadcastAt !== undefined
+					)
+				)
+					return;
+				this.persist({
+					providerSettlement: { claimTxidHex: txid, reportedAt: Date.now() }
+				});
+			})
+			.catch(() =>
+				this.deps.log('swap_settlement_check_failed', {
+					swapId: this.swapIdHex
+				})
+			)
+			.finally(() => {
+				if (this.settlementCheck === check) this.settlementCheck = undefined;
+			});
+	}
+
+	private async pollStatus(
+		signal?: AbortSignal
+	): Promise<swaps.ISwapStatus | null> {
 		const now = Date.now();
 		if (now - this.lastStatusPollAt < this.deps.policy.statusPollMs)
 			return null;
 		this.lastStatusPollAt = now;
 		const requestId = crypto.randomBytes(8);
 		try {
-			return await exchange(this.deps.link, {
+			const reply = await exchange(this.deps.link, {
+				signal,
 				peerHex: this.rec.providerNodeIdHex,
 				requestSubtype: message.BeignetCustomSubtype.SWAP_STATUS_REQUEST,
 				requestPayload: swaps.encodeSwapStatusRequest({
@@ -494,7 +571,9 @@ export class ReverseSwap {
 				timeoutMs: this.deps.policy.replyTimeoutMs,
 				timeoutMessage: 'provider did not answer the status request'
 			});
+			return reply.swapId.toString('hex') === this.swapIdHex ? reply : null;
 		} catch (err) {
+			if (signal?.aborted) return null;
 			this.deps.log('swap_status_poll_failed', {
 				swapId: this.rec.swapIdHex,
 				error: String(err)
@@ -802,6 +881,7 @@ export class ReverseSwap {
 		});
 		this.persist({
 			funding: undefined,
+			providerSettlement: undefined,
 			state: this.rec.state === 'FUNDED' ? 'PAYING' : this.rec.state
 		});
 	}
@@ -1207,6 +1287,9 @@ export class ReverseSwap {
 	run(payOpts: { maxFeeSat?: bigint } = {}): Promise<IReverseSwapRecord> {
 		if (this.running) return this.running;
 		this.stopped = false;
+		let watching = false;
+		let changed = false;
+		let unwatch: (() => void) | undefined;
 		this.running = (async (): Promise<IReverseSwapRecord> => {
 			if (this.externalHandoff) {
 				try {
@@ -1237,7 +1320,29 @@ export class ReverseSwap {
 					);
 				} else this.adoptPayment(known);
 			}
+			const { chain } = this.deps;
+			if (chain.watchOutput && !isTerminalReverseSwapState(this.rec.state)) {
+				// Subscription setup may stall or fail. Never delay polling behind it.
+				watching = true;
+				const script = Buffer.from(this.rec.htlcOutputScriptHex, 'hex');
+				void Promise.resolve()
+					.then(() =>
+						chain.watchOutput!(script, () => {
+							if (!watching || this.stopped) return;
+							changed = true;
+							this.poke();
+						})
+					)
+					.then((off) => {
+						if (watching) unwatch = off;
+						else off();
+					})
+					.catch(() =>
+						this.deps.log('swap_watch_failed', { swapId: this.swapIdHex })
+					);
+			}
 			while (!this.stopped && !isTerminalReverseSwapState(this.rec.state)) {
+				changed = false;
 				try {
 					await this.tick();
 				} catch (err) {
@@ -1247,6 +1352,8 @@ export class ReverseSwap {
 					});
 				}
 				if (this.stopped || isTerminalReverseSwapState(this.rec.state)) break;
+				// A notification during a read needs one fresh pass.
+				if (changed) continue;
 				await new Promise<void>((resolve) => {
 					const t = setTimeout(resolve, this.deps.policy.chainPollMs);
 					this.wake = (): void => {
@@ -1259,8 +1366,14 @@ export class ReverseSwap {
 			if (!this.stopped) await this.refreshPayment();
 			return this.record();
 		})().finally(() => {
+			watching = false;
 			this.running = null;
 			this.wake = null;
+			try {
+				unwatch?.();
+			} catch {
+				this.deps.log('swap_unwatch_failed', { swapId: this.swapIdHex });
+			}
 		});
 		return this.running;
 	}
@@ -1282,6 +1395,7 @@ export class ReverseSwap {
 	 */
 	async stop(): Promise<void> {
 		this.stopped = true;
+		this.settlementCheck?.abort();
 		this.externalHandoff?.cancel();
 		this.externalHandoff = null;
 		this.wake?.();

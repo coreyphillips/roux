@@ -19,11 +19,23 @@ function scriptHash(script: Buffer): string {
 		.toString('hex');
 }
 
+/** Older Beignet backends do not offer per-listener cleanup. */
+interface IElectrumBackend extends chain.IChainBackend {
+	watchScriptHash?(hash: string, onChange: () => void): Promise<() => void>;
+}
+
 export class ElectrumChain implements ISwapChain {
 	private tip: number | undefined;
 	private subscribed: Promise<void> | null = null;
+	readonly watchOutput?: ISwapChain['watchOutput'];
 
-	constructor(private readonly backend: chain.IChainBackend) {}
+	constructor(private readonly backend: IElectrumBackend) {
+		const watch = backend.watchScriptHash?.bind(backend);
+		if (watch) {
+			this.watchOutput = (script, onChange): Promise<() => void> =>
+				watch(scriptHash(script), onChange);
+		}
+	}
 
 	private async ensureTip(): Promise<void> {
 		if (!this.subscribed) {

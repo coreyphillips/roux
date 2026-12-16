@@ -17,6 +17,7 @@ export interface IExchangeParams<T> {
 	decode: (payload: Buffer) => T;
 	timeoutMs: number;
 	timeoutMessage: string;
+	signal?: AbortSignal;
 	/** Construct a protocol-specific timeout error when needed. */
 	timeoutError?: (message: string) => Error;
 }
@@ -27,9 +28,19 @@ export function exchange<T extends { requestId: Buffer }>(
 ): Promise<T> {
 	const peerHex = params.peerHex.toLowerCase();
 	return new Promise<T>((resolve, reject) => {
+		params.signal?.throwIfAborted();
 		let unsubscribe: () => void = () => undefined;
-		const timer = setTimeout(() => {
+		const release = (): void => {
+			clearTimeout(timer);
+			params.signal?.removeEventListener('abort', onAbort);
 			unsubscribe();
+		};
+		const onAbort = (): void => {
+			release();
+			reject(params.signal?.reason);
+		};
+		const timer = setTimeout(() => {
+			release();
 			reject(
 				params.timeoutError?.(params.timeoutMessage) ??
 					new Error(params.timeoutMessage)
@@ -47,11 +58,11 @@ export function exchange<T extends { requestId: Buffer }>(
 				return;
 			}
 			if (!decoded.requestId.equals(params.requestId)) return;
-			clearTimeout(timer);
-			unsubscribe();
+			release();
 			resolve(decoded);
 		};
 		try {
+			params.signal?.addEventListener('abort', onAbort, { once: true });
 			unsubscribe = link.onCustomMessage(onMessage);
 			link.sendCustomMessage(
 				peerHex,
@@ -59,8 +70,7 @@ export function exchange<T extends { requestId: Buffer }>(
 				params.requestPayload
 			);
 		} catch (err) {
-			clearTimeout(timer);
-			unsubscribe();
+			release();
 			reject(err);
 		}
 	});

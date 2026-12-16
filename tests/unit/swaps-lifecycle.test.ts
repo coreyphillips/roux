@@ -130,6 +130,132 @@ describe('ReverseSwap lifecycle', function () {
 		expect(s.payer.calls).to.be.empty;
 	});
 
+	describe('output watches', function () {
+		function watch(chain: MockChain): {
+			listeners: Array<() => void>;
+			scripts: string[];
+			retired: number;
+		} {
+			const listeners: Array<() => void> = [];
+			const scripts: string[] = [];
+			const calls = { listeners, scripts, retired: 0 };
+			Object.assign(chain, {
+				async watchOutput(
+					script: Buffer,
+					notify: () => void
+				): Promise<() => void> {
+					scripts.push(script.toString('hex'));
+					listeners.push(notify);
+					return () => calls.retired++;
+				}
+			});
+			return calls;
+		}
+
+		it('checks funding on each hint and rechecks a change during a stale read', async function () {
+			const s = scene({ chainPollMs: 60_000 });
+			const swap = await started(s);
+			const calls = watch(s.chain);
+			const running = swap.run();
+			try {
+				await waitFor(() => !!calls.listeners.length, 'watch registration');
+				expect(calls.scripts).to.deep.equal([
+					swap.record().htlcOutputScriptHex
+				]);
+				const changed = calls.listeners[0];
+				s.provider.fund(s.chain, swap.swapIdHex);
+				changed();
+				await waitFor(() => !!swap.record().funding, 'unconfirmed funding');
+				expect(swap.state).to.equal('PAYING');
+				expect(s.chain.broadcasts).to.be.empty;
+
+				// This read returns the old depth. Only a new pass can see the block.
+				const read = s.chain.getOutput.bind(s.chain);
+				s.chain.getOutput = async (
+					...args
+				): ReturnType<MockChain['getOutput']> => {
+					const output = await read(...args);
+					s.chain.getOutput = read;
+					s.chain.mine();
+					changed();
+					changed();
+					return output;
+				};
+				changed();
+				await waitFor(() => s.chain.broadcasts.length === 1, 'claim broadcast');
+				expect(swap.state).to.equal('CLAIM_BROADCAST');
+				expect(swap.record().payment?.status).to.equal('pending');
+				s.chain.mine();
+				changed();
+				await waitFor(() => swap.state === 'CLAIMED', 'claim confirmation');
+				expect((await running).state).to.equal('CLAIMED');
+				expect(calls.retired).to.equal(1);
+				expect(s.chain.broadcasts).to.have.length(1);
+				expect(s.payer.calls).to.have.length(1);
+			} finally {
+				await swap.stop();
+			}
+		});
+
+		for (const outcome of ['fails', 'stalls']) {
+			it(`keeps polling and cleans up when watch registration ${outcome}`, async function () {
+				const s = scene();
+				const swap = await started(s);
+				let register!: (off: () => void) => void;
+				Object.assign(s.chain, {
+					async watchOutput(): Promise<() => void> {
+						if (outcome === 'fails')
+							throw new Error('subscription unavailable');
+						return new Promise((resolve) => (register = resolve));
+					}
+				});
+				const running = swap.run();
+				try {
+					await waitFor(() => s.payer.tracked.length >= 2, 'periodic checks');
+					s.provider.fund(s.chain, swap.swapIdHex, { height: 1000 });
+					await waitFor(
+						() => s.chain.broadcasts.length === 1,
+						'claim by polling'
+					);
+				} finally {
+					await swap.stop();
+				}
+				expect((await running).state).to.equal('CLAIM_BROADCAST');
+				if (outcome === 'fails') {
+					expect(s.logs).to.include('swap_watch_failed');
+				} else {
+					let retired = 0;
+					register(() => retired++);
+					await waitFor(() => retired === 1, 'late watch cleanup');
+				}
+			});
+		}
+
+		it('detaches on stop and ignores the retired listener after restart', async function () {
+			const s = scene({ chainPollMs: 60_000 });
+			const swap = await started(s);
+			const calls = watch(s.chain);
+			try {
+				void swap.run();
+				await waitFor(() => calls.listeners.length === 1, 'initial watch');
+				await swap.stop();
+				expect(calls.retired).to.equal(1);
+				void swap.run();
+				await waitFor(() => calls.listeners.length === 2, 'fresh watch');
+				const reads = s.payer.tracked.length;
+				calls.listeners[0]();
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(s.payer.tracked).to.have.length(reads);
+				calls.listeners[1]();
+				await waitFor(() => s.payer.tracked.length > reads, 'active listener');
+			} finally {
+				await swap.stop();
+			}
+			expect(calls.retired).to.equal(2);
+			expect(s.payer.calls).to.have.length(1);
+		});
+	});
+
 	it('holds an unresolved swap open until a confirmed transaction spends the funding outpoint', async function () {
 		const s = scene();
 		const swap = await started(s);

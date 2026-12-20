@@ -30,6 +30,13 @@ export interface IOpeningKeyIndices {
 	payment: number;
 }
 
+export interface IOpeningKeySearch {
+	/** Search each family independently, starting at these local hints. */
+	start: IOpeningKeyIndices;
+	/** Maximum number of derivations per family, from 1 to 64. */
+	count: number;
+}
+
 interface IChannelRow {
 	channel_point: string;
 	commitment_type: string;
@@ -60,6 +67,7 @@ export interface IOpeningSnapshot {
 		identity_pubkey: string;
 		chains: { chain: string; network: string }[];
 		synced_to_chain: boolean;
+		block_hash?: string;
 	};
 	pending: { pending_open_channels: { channel: IPending }[] };
 	open: { channels: IActive[] };
@@ -278,6 +286,52 @@ export function inspectOpening(
 	};
 }
 
+/** The provider never chooses the range. Match the two scripts separately
+ * because the receiving wallet can advance each key family independently.
+ * A match only selects candidates for the full checks in inspectOpening. */
+export async function locateOpeningKeys(
+	evidence: IOpeningEvidence,
+	search: IOpeningKeySearch,
+	derive: (family: number, index: number) => Promise<IKey>
+): Promise<IOpeningKeyIndices> {
+	const { funding, payment } = search.start;
+	const { count } = search;
+	checkIndices({ funding, payment });
+	check(
+		Number.isInteger(count) &&
+			count > 0 &&
+			count <= 64 &&
+			Math.max(funding, payment) + count <= 0x80000000,
+		'Invalid local key search range'
+	);
+	const provider = pubkey(evidence.providerFundingKey);
+	const tx = unsigned(evidence.fundingHex);
+	const commitment = unsigned(evidence.commitmentHex);
+	check(tx.outs.length === 1, 'Expected one channel output');
+	async function find(
+		family: number,
+		start: number,
+		match: (key: Buffer) => boolean
+	): Promise<number> {
+		for (let index = start; index < start + count; index++) {
+			const key = localKey(await derive(family, index), family, index);
+			if (match(key)) return index;
+		}
+		throw new Error('No matching local key in family ' + family);
+	}
+	return {
+		funding: await find(0, funding, (key) =>
+			script
+				.createFundingScript(key, provider)
+				.p2wshOutput.equals(tx.outs[0].script)
+		),
+		payment: await find(3, payment, (key) => {
+			const payout = script.buildToRemoteAnchorOutput(key).script;
+			return commitment.outs.some((out) => out.script.equals(payout));
+		})
+	};
+}
+
 /** Read the recipient's own TLS-authenticated LND. Uses WalletKit DeriveKey,
  * never DeriveNextKey. Throws on missing evidence, including an opening that
  * changes phase between requests. Rereading the observation is harmless. */
@@ -290,12 +344,11 @@ export async function observeLndOpening(
 	},
 	terms: IOpeningTerms,
 	evidence: IOpeningEvidence,
-	indices: IOpeningKeyIndices
+	indices: IOpeningKeyIndices | IOpeningKeySearch,
+	expectedBlockHash?: string
 ): Promise<IOpeningObservation> {
 	const expected = { ...terms };
 	const proof = { ...evidence };
-	const keys = { ...indices };
-	checkIndices(keys);
 	const ep: IHttpEndpoint = {
 		host: options.host,
 		port: options.port ?? 8080,
@@ -307,11 +360,22 @@ export async function observeLndOpening(
 			key_family: family,
 			key_index: index
 		});
+	const keys =
+		'start' in indices
+			? await locateOpeningKeys(proof, indices, derive)
+			: { ...indices };
+	checkIndices(keys);
 	const info = await requestJson<IOpeningSnapshot['info']>(
 		ep,
 		'GET',
 		'/v1/getinfo'
 	);
+	if (expectedBlockHash !== undefined) {
+		check(
+			info.block_hash === expectedBlockHash,
+			'LND and Bitcoin Core disagree on the chain tip'
+		);
+	}
 	const pending = await requestJson<IOpeningSnapshot['pending']>(
 		ep,
 		'GET',

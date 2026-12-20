@@ -1,51 +1,177 @@
-import { expect } from 'chai';
-import { IOpeningEvidence, observeLndOpening } from '../../src/lnd';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Transaction } from 'bitcoinjs-lib';
+import {
+	fundLndRegtestChannel,
+	getLndRegtestFundingStatus,
+	ILndRegtestFunding,
+	IOpeningTerms,
+	observeLndOpening
+} from '../../src/lnd';
+import { FileStorage } from '../../src/storage';
 
-interface IObservation {
+interface IObservation extends Pick<ILndRegtestFunding, 'lnd' | 'evidence'> {
 	phase: 'pending' | 'active';
-	lnd: Parameters<typeof observeLndOpening>[0];
 	recipient: string;
 	provider: string;
 	point: string;
-	evidence: IOpeningEvidence;
 }
 
-describe('External funding to a stock LND recipient', function () {
+interface ISession
+	extends IObservation,
+		Pick<ILndRegtestFunding, 'core' | 'providerSignedHex'> {
+	payerPoint: string;
+}
+
+function terms({ recipient, provider, point }: IObservation): IOpeningTerms {
+	return {
+		recipient,
+		provider,
+		point,
+		capacitySat: 150000,
+		localBalanceSat: 100000,
+		maxReserveSat: 1500
+	};
+}
+
+describe('Self-funding to stock LND from the owner’s Core wallet', function () {
 	this.timeout(150_000);
-	it('observes the signed allocation before signing and after confirmation', async function () {
-		if (process.env.ROUX_LND_OPENING_REGTEST !== '1') return this.skip();
-		// The opt-in run requires the Beignet source checkout with the live
-		// harness. The published package omits test sources.
-		const {
-			runExternalFundingRegtest
-		} = require('../../node_modules/beignet/scripts/regtest-live/external-funding-lnd');
-		const phases: string[] = [];
-		await runExternalFundingRegtest(
-			async (event: IObservation): Promise<void> => {
-				const { phase, lnd, recipient, provider, point, evidence } = event;
-				// Only the first open of a fresh disposable node uses these indices.
+	for (const recoverOffline of [false, true]) {
+		const scenario = recoverOffline
+			? 'restarts LND without its peer, loses the broadcast reply and sweeps the force close'
+			: 'checks both contributions, signs once and pays over the confirmed channel';
+		it(scenario, async function () {
+			if (process.env.ROUX_LND_OPENING_REGTEST !== '1') return this.skip();
+			const {
+				runExternalFundingRegtest
+			} = require('../../node_modules/beignet/scripts/regtest-live/external-funding-lnd');
+			const dir = mkdtempSync(join(tmpdir(), 'roux-self-funding-'));
+			const storage = (): FileStorage =>
+				new FileStorage(join(dir, 'ledger.json'));
+			const phases: string[] = [];
+			const keys = { start: { funding: 0, payment: 0 }, count: 4 };
+			let reconcile: () => ReturnType<typeof getLndRegtestFundingStatus>;
+			const observe = async (event: IObservation): Promise<void> => {
 				const result = await observeLndOpening(
-					lnd,
-					{
-						recipient,
-						provider,
-						point,
-						capacitySat: 150000,
-						localBalanceSat: 100000,
-						maxReserveSat: 1500
-					},
-					evidence,
-					{ funding: 0, payment: 0 }
+					event.lnd,
+					terms(event),
+					event.evidence,
+					keys
 				);
-				expect(result).to.deep.equal({
-					state: phase,
-					point,
+				assert.deepEqual(result, {
+					state: event.phase,
+					point: event.point,
 					localBalanceSat: 100000,
 					reserveSat: 1500
 				});
-				phases.push(phase);
+				if (event.phase === 'active') {
+					const status = await reconcile();
+					assert.equal(status.output, 'confirmed');
+					assert.equal(status.confirmations, 6);
+				}
+				phases.push(event.phase);
+			};
+			const calls: string[] = [];
+			const selfFund = async (event: ISession): Promise<string> => {
+				const { lnd, evidence, providerSignedHex, payerPoint } = event;
+				const approved = {
+					...terms(event),
+					payerPoint,
+					maxMinerFeeSat: 1000,
+					requestId: randomBytes(32).toString('hex'),
+					expiresAtMs: Date.now() + 60000
+				};
+				const core = {
+					async rpc<T>(method: string, params?: unknown[]): Promise<T> {
+						calls.push(method);
+						const result = await event.core.rpc<T>(method, params);
+						if (recoverOffline && method === 'sendrawtransaction')
+							throw new Error('Simulated lost broadcast reply');
+						return result;
+					}
+				};
+				const options = {
+					lnd,
+					core,
+					keys,
+					terms: approved,
+					evidence,
+					providerSignedHex
+				};
+				const fund = (
+					changes: Partial<ILndRegtestFunding> = {}
+				): Promise<string> =>
+					fundLndRegtestChannel({ ...options, ...changes }, storage());
+
+				await assert.rejects(
+					fund({ terms: { ...approved, maxMinerFeeSat: 999 } }),
+					/fee/
+				);
+				await assert.rejects(
+					fund({
+						evidence: { ...evidence, fundingSignedHex: '00'.repeat(64) }
+					}),
+					/signature/
+				);
+				if (recoverOffline) {
+					await assert.rejects(
+						fund({ keys: { ...keys, count: 1 } }),
+						/No matching local key/
+					);
+				}
+				const altered = Transaction.fromHex(providerSignedHex);
+				const sig = altered.ins[1].witness[0];
+				sig[sig.length - 2] ^= 1;
+				await assert.rejects(
+					fund({ providerSignedHex: altered.toHex() }),
+					/signature/
+				);
+				assert(!calls.includes('signrawtransactionwithwallet'));
+				assert(!calls.includes('sendrawtransaction'));
+				const id = event.point.split(':')[0];
+				if (recoverOffline) {
+					await assert.rejects(fund(), /lost broadcast reply/);
+				} else {
+					assert.equal(await fund(), id);
+				}
+				// Reopen the ledger. Never sign again, even after an ambiguous RPC.
+				await assert.rejects(fund(), /already attempted/);
+				await assert.rejects(
+					fund({
+						terms: { ...approved, requestId: randomBytes(32).toString('hex') }
+					}),
+					/already attempted/
+				);
+				reconcile = (): ReturnType<typeof getLndRegtestFundingStatus> =>
+					getLndRegtestFundingStatus(core, storage(), approved.requestId);
+				assert.deepEqual(await reconcile(), {
+					txid: id,
+					output: 'mempool',
+					confirmations: 0,
+					lastStep: recoverOffline ? 'signed' : 'submitted'
+				});
+				return id;
+			};
+			try {
+				await runExternalFundingRegtest(observe, { recoverOffline, selfFund });
+				assert.deepEqual(
+					phases,
+					recoverOffline ? ['pending'] : ['pending', 'active']
+				);
+				for (const method of [
+					'lockunspent',
+					'signrawtransactionwithwallet',
+					'testmempoolaccept',
+					'sendrawtransaction'
+				]) {
+					assert.equal(calls.filter((name) => name === method).length, 1);
+				}
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
 			}
-		);
-		expect(phases).to.deep.equal(['pending', 'active']);
-	});
+		});
+	}
 });

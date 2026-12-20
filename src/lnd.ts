@@ -101,5 +101,15 @@ export type {
 	IOpeningTerms,
 	IOpeningEvidence,
 	IOpeningKeyIndices,
+	IOpeningKeySearch,
 	IOpeningObservation
 } from './direct-funding/lnd-opening';
+
+export {
+	fundLndRegtestChannel,
+	getLndRegtestFundingStatus
+} from './direct-funding/lnd-self-funding';
+export type {
+	ILndRegtestFunding,
+	ISelfFundingTerms
+} from './direct-funding/lnd-self-funding';

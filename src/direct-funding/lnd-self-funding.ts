@@ -1,0 +1,388 @@
+/** A local Bitcoin Core payer funding its owner's stock LND on regtest. */
+import { isPointCompressed, verify } from '@bitcoinerlab/secp256k1';
+import {
+	address,
+	networks,
+	payments,
+	script,
+	Transaction
+} from 'bitcoinjs-lib';
+import { IWalletDataStorage, isEphemeralStorage } from '../storage';
+import type { BitcoinCoreChain } from '../swaps/bitcoin-core-chain';
+import {
+	IOpeningEvidence,
+	IOpeningKeySearch,
+	IOpeningTerms,
+	observeLndOpening
+} from './lnd-opening';
+
+type Core = Pick<BitcoinCoreChain, 'rpc'>;
+
+export interface ISelfFundingTerms extends IOpeningTerms {
+	/** Local, single-use review ID. 32 random bytes in lowercase hex. */
+	requestId: string;
+	/** The exact coin selected in the owner's Core wallet. */
+	payerPoint: string;
+	maxMinerFeeSat: number;
+	expiresAtMs: number;
+}
+
+export interface ILndRegtestFunding {
+	/** Trusted local connections. Core must select the payer wallet. */
+	core: Core;
+	lnd: Parameters<typeof observeLndOpening>[0];
+	/** Locally reviewed and independent of the opening peer. */
+	terms: ISelfFundingTerms;
+	keys: IOpeningKeySearch;
+	/** The only two fields supplied by the provider. */
+	evidence: IOpeningEvidence;
+	providerSignedHex: string;
+}
+
+interface ICoin {
+	scriptHex: string;
+	sats: number;
+}
+
+function check(condition: unknown, reason: string): asserts condition {
+	if (!condition) throw new Error(reason);
+}
+
+function point(input: Transaction['ins'][number]): string {
+	return Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index;
+}
+
+function checkExpiry(terms: ISelfFundingTerms): void {
+	check(
+		Number.isSafeInteger(terms.expiresAtMs) && terms.expiresAtMs > Date.now(),
+		'Self-funding review has expired'
+	);
+}
+
+function decode(hex: string): Transaction {
+	check(
+		typeof hex === 'string' &&
+			hex.length <= 2000 &&
+			/^(?:[0-9a-f]{2})+$/.test(hex),
+		'Invalid funding transaction encoding'
+	);
+	const tx = Transaction.fromHex(hex);
+	check(tx.toHex() === hex, 'Noncanonical funding transaction');
+	return tx;
+}
+
+async function regtestTip(core: Core): Promise<string> {
+	const info = await core.rpc<{
+		chain: string;
+		bestblockhash: string;
+		initialblockdownload: boolean;
+	}>('getblockchaininfo');
+	const tip = info.bestblockhash;
+	check(
+		info.chain === 'regtest' &&
+			info.initialblockdownload === false &&
+			/^[a-f0-9]{64}$/.test(tip),
+		'Requires synced Bitcoin Core on regtest'
+	);
+	return tip;
+}
+
+async function readCoin(
+	core: Core,
+	input: Transaction['ins'][number],
+	tip: string,
+	ours: boolean
+): Promise<ICoin> {
+	const id = Buffer.from(input.hash).reverse().toString('hex');
+	const output = await core.rpc<{
+		bestblock: string;
+		confirmations: number;
+		coinbase: boolean;
+		value: number;
+		scriptPubKey: { hex: string };
+	} | null>('gettxout', [id, input.index, true]);
+	check(
+		output &&
+			output.bestblock === tip &&
+			output.coinbase === false &&
+			Number.isSafeInteger(output.confirmations) &&
+			output.confirmations >= 1,
+		'Missing, spent, unconfirmed or stale funding coin'
+	);
+	const scriptHex = output.scriptPubKey.hex;
+	check(/^0014[0-9a-f]{40}$/.test(scriptHex), 'Expected a P2WPKH funding coin');
+	const sats = Math.round(output.value * 1e8);
+	check(
+		Number.isSafeInteger(sats) && sats > 0 && sats / 1e8 === output.value,
+		'Invalid funding coin value'
+	);
+	const addr = address.fromOutputScript(
+		Buffer.from(scriptHex, 'hex'),
+		networks.regtest
+	);
+	const owner = await core.rpc<{ ismine: boolean; scriptPubKey: string }>(
+		'getaddressinfo',
+		[addr]
+	);
+	check(
+		owner.ismine === ours && owner.scriptPubKey === scriptHex,
+		'Unexpected funding coin ownership'
+	);
+	return { scriptHex, sats };
+}
+
+/** Only a native P2WPKH witness committing to both inputs and every output. */
+function checkWitness(tx: Transaction, index: number, coin: ICoin): void {
+	const witness = tx.ins[index].witness;
+	const [encoded, pubkey] = witness;
+	check(
+		witness.length === 2 &&
+			isPointCompressed(pubkey) &&
+			payments.p2wpkh({ pubkey }).output!.toString('hex') === coin.scriptHex,
+		'Witness does not match funding coin'
+	);
+	const { signature, hashType } = script.signature.decode(encoded);
+	check(hashType === Transaction.SIGHASH_ALL, 'Funding requires SIGHASH_ALL');
+	const digest = tx.hashForWitnessV0(
+		index,
+		payments.p2pkh({ pubkey }).output!,
+		coin.sats,
+		hashType
+	);
+	check(
+		verify(digest, pubkey, signature, true),
+		'Invalid funding input signature'
+	);
+}
+
+/** Inspect the peer's signed contribution against the payer's own view of
+ * the UTXO set. Input zero belongs to the payer. No change or service fee. */
+export async function checkContributions(
+	core: Core,
+	terms: ISelfFundingTerms,
+	unsignedHex: string,
+	providerSignedHex: string
+): Promise<{ tip: string; payer: ICoin; feeSat: number }> {
+	checkExpiry(terms);
+	const tx = decode(providerSignedHex);
+	check(
+		tx.version === 2 &&
+			tx.locktime === 0 &&
+			tx.ins.length === 2 &&
+			tx.ins.every((i) => !i.script.length && i.sequence === 0xffffffff) &&
+			tx.outs.length === 1 &&
+			tx.outs[0].value === terms.capacitySat &&
+			terms.point === tx.getId() + ':0',
+		'Unexpected self-funding transaction'
+	);
+	check(
+		point(tx.ins[0]) === terms.payerPoint &&
+			point(tx.ins[1]) !== terms.payerPoint &&
+			tx.ins[0].witness.length === 0,
+		'Expected one unsigned payer coin at input zero'
+	);
+	const bare = tx.clone();
+	bare.setWitness(1, []);
+	check(
+		bare.toHex() === unsignedHex,
+		'Provider changed the opening transaction'
+	);
+	const tip = await regtestTip(core);
+	const payer = await readCoin(core, tx.ins[0], tip, true);
+	const provider = await readCoin(core, tx.ins[1], tip, false);
+	check(
+		provider.sats === terms.capacitySat - terms.localBalanceSat,
+		'Provider contribution differs from reviewed terms'
+	);
+	const feeSat = payer.sats - terms.localBalanceSat;
+	check(
+		Number.isSafeInteger(terms.maxMinerFeeSat) &&
+			Number.isSafeInteger(feeSat) &&
+			feeSat > 0 &&
+			feeSat <= terms.maxMinerFeeSat,
+		'Miner fee outside approved range'
+	);
+	checkWitness(tx, 1, provider);
+	return { tip, payer, feeSat };
+}
+
+function requestKey(requestId: string): string {
+	check(
+		typeof requestId === 'string' && /^[a-f0-9]{64}$/.test(requestId),
+		'Invalid local request ID'
+	);
+	return 'lnd-self-funding:request:' + requestId;
+}
+
+interface IFundingAttempt {
+	state: 'reserved' | 'signed' | 'submitted';
+	txid: string;
+	feeSat: number;
+	terms: ISelfFundingTerms;
+	hex?: string;
+}
+
+/** Read-only reconciliation. An absent output may be spent, conflicted or
+ * unknown. Never infer that it is safe to pay again. */
+export async function getLndRegtestFundingStatus(
+	core: Core,
+	storage: IWalletDataStorage,
+	requestId: string
+): Promise<{
+	txid: string;
+	lastStep: IFundingAttempt['state'];
+	output: 'unknown' | 'mempool' | 'confirmed';
+	confirmations: number;
+}> {
+	const raw = storage.loadWalletData(requestKey(requestId));
+	check(raw, 'No local self-funding attempt');
+	const { txid, state, terms, hex } = JSON.parse(raw) as IFundingAttempt;
+	check(
+		terms.requestId === requestId &&
+			terms.point === txid + ':0' &&
+			/^[0-9a-f]{64}$/.test(txid) &&
+			['reserved', 'signed', 'submitted'].includes(state),
+		'Inconsistent self-funding record'
+	);
+	const unknown = {
+		txid,
+		lastStep: state,
+		output: 'unknown' as const,
+		confirmations: 0
+	};
+	if (state === 'reserved') return unknown;
+	check(hex, 'Missing signed transaction');
+	const tx = decode(hex);
+	check(
+		tx.getId() === txid && tx.outs.length === 1,
+		'Inconsistent signed transaction'
+	);
+	const tip = await regtestTip(core);
+	const output = await core.rpc<{
+		bestblock: string;
+		confirmations: number;
+		value: number;
+		scriptPubKey: { hex: string };
+	} | null>('gettxout', [txid, 0, true]);
+	if (!output) return unknown;
+	check(
+		output.bestblock === tip &&
+			Number.isSafeInteger(output.confirmations) &&
+			output.confirmations >= 0 &&
+			output.value === tx.outs[0].value / 1e8 &&
+			output.scriptPubKey.hex === tx.outs[0].script.toString('hex'),
+		'Inconsistent funding output'
+	);
+	return {
+		txid,
+		lastStep: state,
+		output: output.confirmations ? 'confirmed' : 'mempool',
+		confirmations: output.confirmations
+	};
+}
+
+/** Single-writer regtest experiment. The caller authorizes one exact opening.
+ * Core signs last and publishes locally. No witness goes back to the peer.
+ * An interrupted attempt requires reconciliation, never a second signature. */
+export async function fundLndRegtestChannel(
+	options: ILndRegtestFunding,
+	storage: IWalletDataStorage
+): Promise<string> {
+	const { core, providerSignedHex } = options;
+	const terms = { ...options.terms };
+	const evidence = { ...options.evidence };
+	const lnd = { ...options.lnd };
+	const keys = { start: { ...options.keys.start }, count: options.keys.count };
+	check(!isEphemeralStorage(storage), 'Self-funding needs durable storage');
+	const request = requestKey(terms.requestId);
+	const coin = 'lnd-self-funding:coin:' + terms.payerPoint;
+	const unused = (): void => {
+		check(
+			storage.loadWalletData(request) === null &&
+				storage.loadWalletData(coin) === null,
+			'Self-funding already attempted. Reconcile the original transaction'
+		);
+	};
+	unused();
+	const { tip, payer, feeSat } = await checkContributions(
+		core,
+		terms,
+		evidence.fundingHex,
+		providerSignedHex
+	);
+	const observation = await observeLndOpening(lnd, terms, evidence, keys, tip);
+	check(observation.state === 'pending', 'Expected a pending opening');
+	check(
+		(await core.rpc('getbestblockhash')) === tip,
+		'Chain tip changed during review'
+	);
+	checkExpiry(terms);
+
+	// No await between the last check and reserving the request and coin.
+	unused();
+	const txid = terms.point.split(':')[0];
+	const record = (state: IFundingAttempt['state'], hex?: string): void =>
+		storage.saveWalletData(
+			request,
+			JSON.stringify({ state, txid, feeSat, terms, hex })
+		);
+	record('reserved');
+	storage.saveWalletData(coin, terms.requestId);
+	const [payerId, vout] = terms.payerPoint.split(':');
+	check(
+		(await core.rpc('lockunspent', [
+			false,
+			[{ txid: payerId, vout: Number(vout) }],
+			true
+		])) === true,
+		'Could not reserve the selected coin'
+	);
+	// Key discovery can span several RPCs. Read both coins again after
+	// reserving the payer coin. A mempool spend need not change the tip.
+	const current = await checkContributions(
+		core,
+		terms,
+		evidence.fundingHex,
+		providerSignedHex
+	);
+	check(current.tip === tip, 'Chain tip changed before signing');
+	checkExpiry(terms);
+	const result = await core.rpc<{ complete: boolean; hex: string }>(
+		'signrawtransactionwithwallet',
+		[providerSignedHex]
+	);
+	check(
+		result.complete === true,
+		'Wallet did not complete the funding transaction'
+	);
+	const signedHex = result.hex;
+	const signed = decode(signedHex);
+	check(signed.getId() === txid, 'Wallet changed the funding transaction');
+	checkWitness(signed, 0, payer);
+	signed.setWitness(0, []);
+	check(
+		signed.toHex() === providerSignedHex,
+		'Wallet changed the provider witness'
+	);
+	record('signed', signedHex);
+
+	const [test] = await core.rpc<{ txid: string; allowed: boolean }[]>(
+		'testmempoolaccept',
+		[[signedHex]]
+	);
+	check(
+		test?.allowed === true && test.txid === txid,
+		'Core rejected the funding transaction'
+	);
+	check(
+		(await core.rpc('getbestblockhash')) === tip,
+		'Chain tip changed before publication'
+	);
+	checkExpiry(terms);
+	check(
+		(await core.rpc('sendrawtransaction', [signedHex])) === txid,
+		'Unknown publication outcome. Reconcile the original transaction'
+	);
+	record('submitted', signedHex);
+	return txid;
+}

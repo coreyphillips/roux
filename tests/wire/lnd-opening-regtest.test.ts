@@ -11,6 +11,7 @@ import {
 	IOpeningTerms,
 	observeLndOpening
 } from '../../src/lnd';
+import { readBackup } from './lnd-scb/reader';
 import { FileStorage } from '../../src/storage';
 
 interface IObservation extends Pick<ILndRegtestFunding, 'lnd' | 'evidence'> {
@@ -22,7 +23,10 @@ interface IObservation extends Pick<ILndRegtestFunding, 'lnd' | 'evidence'> {
 
 interface ISession
 	extends IObservation,
-		Pick<ILndRegtestFunding, 'core' | 'providerSignedHex'> {
+		Pick<
+			ILndRegtestFunding,
+			'core' | 'providerSignedHex' | 'receiverCommitmentPoint'
+		> {
 	payerPoint: string;
 }
 
@@ -94,6 +98,8 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 					}
 				};
 				const options = {
+					receiverCommitmentPoint: event.receiverCommitmentPoint,
+					readBackup,
 					lnd,
 					core,
 					keys,
@@ -122,6 +128,32 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 						/No matching local key/
 					);
 				}
+				// The opening peer cannot substitute the initial commitment
+				// point. The resulting delayed script must match our own backup.
+				await assert.rejects(
+					fund({ receiverCommitmentPoint: event.provider }),
+					/delayed payout/
+				);
+				await assert.rejects(
+					fund({
+						readBackup: async (backup, key) => ({
+							...(await readBackup(backup, key)),
+							point: 'another:0'
+						})
+					}),
+					/different opening/
+				);
+				await assert.rejects(
+					fund({
+						readBackup: async (backup, key) => {
+							const fields = await readBackup(backup, key);
+							const bytes = Buffer.from(fields.signature, 'hex');
+							bytes[bytes.length - 1] ^= 1;
+							return { ...fields, signature: bytes.toString('hex') };
+						}
+					}),
+					/signature/
+				);
 				const altered = Transaction.fromHex(providerSignedHex);
 				const sig = altered.ins[1].witness[0];
 				sig[sig.length - 2] ^= 1;
@@ -129,6 +161,14 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 					fund({ providerSignedHex: altered.toHex() }),
 					/signature/
 				);
+				await assert.rejects(
+					fundLndRegtestChannel(options, {
+						saveWalletData: (): void => {},
+						loadWalletData: (): null => null
+					}),
+					/retain self-funding recovery data/
+				);
+				assert(!calls.includes('lockunspent'));
 				assert(!calls.includes('signrawtransactionwithwallet'));
 				assert(!calls.includes('sendrawtransaction'));
 				const id = event.point.split(':')[0];

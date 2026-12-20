@@ -7,13 +7,22 @@ import {
 	script,
 	Transaction
 } from 'bitcoinjs-lib';
+import {
+	captureRecovery,
+	FundingRecoveryState,
+	readRecoveryState,
+	IRecoveryRecord,
+	LndBackupReader,
+	pendingWindow
+} from './lnd-recovery';
 import { IWalletDataStorage, isEphemeralStorage } from '../storage';
 import type { BitcoinCoreChain } from '../swaps/bitcoin-core-chain';
 import {
 	IOpeningEvidence,
 	IOpeningKeySearch,
 	IOpeningTerms,
-	observeLndOpening
+	observeLndOpening,
+	openingEndpoint
 } from './lnd-opening';
 
 type Core = Pick<BitcoinCoreChain, 'rpc'>;
@@ -34,7 +43,10 @@ export interface ILndRegtestFunding {
 	/** Locally reviewed and independent of the opening peer. */
 	terms: ISelfFundingTerms;
 	keys: IOpeningKeySearch;
-	/** The only two fields supplied by the provider. */
+	/** Trusted local decoder using stock LND's chanbackup package. */
+	readBackup: LndBackupReader;
+	/** The following three fields come from the opening peer. */
+	receiverCommitmentPoint: string;
 	evidence: IOpeningEvidence;
 	providerSignedHex: string;
 }
@@ -220,6 +232,62 @@ interface IFundingAttempt {
 	feeSat: number;
 	terms: ISelfFundingTerms;
 	hex?: string;
+	recovery?: IRecoveryRecord;
+}
+
+function loadAttempt(
+	storage: IWalletDataStorage,
+	requestId: string
+): IFundingAttempt {
+	const raw = storage.loadWalletData(requestKey(requestId));
+	check(raw, 'No local self-funding attempt');
+	const attempt = JSON.parse(raw) as IFundingAttempt;
+	const { txid, state, terms } = attempt;
+	check(
+		terms.requestId === requestId &&
+			terms.point === txid + ':0' &&
+			/^[0-9a-f]{64}$/.test(txid) &&
+			['reserved', 'signed', 'submitted'].includes(state),
+		'Inconsistent self-funding record'
+	);
+	return attempt;
+}
+
+/** Reconcile the unspent Bitcoin output with LND. This never signs or
+ * authorizes publishing a historical state, even on a reported timeout. */
+export async function getLndRegtestRecoveryStatus(
+	core: Core,
+	lnd: ILndRegtestFunding['lnd'],
+	storage: IWalletDataStorage,
+	requestId: string
+): Promise<{
+	state: FundingRecoveryState;
+	height: number;
+	tip: string;
+	expiryHeight: number;
+	confirmations: number;
+}> {
+	const { terms, recovery } = loadAttempt(storage, requestId);
+	check(recovery, 'No saved LND recovery record');
+	const tip = await regtestTip(core);
+	const status = await getLndRegtestFundingStatus(core, storage, requestId);
+	const view = await readRecoveryState(
+		openingEndpoint(lnd),
+		terms,
+		recovery,
+		tip,
+		status
+	);
+	check(
+		(await core.rpc('getbestblockhash')) === tip,
+		'Chain tip changed during recovery review'
+	);
+	return {
+		...view,
+		tip,
+		expiryHeight: recovery.expiryHeight,
+		confirmations: status.confirmations
+	};
 }
 
 /** Read-only reconciliation. An absent output may be spent, conflicted or
@@ -234,16 +302,7 @@ export async function getLndRegtestFundingStatus(
 	output: 'unknown' | 'mempool' | 'confirmed';
 	confirmations: number;
 }> {
-	const raw = storage.loadWalletData(requestKey(requestId));
-	check(raw, 'No local self-funding attempt');
-	const { txid, state, terms, hex } = JSON.parse(raw) as IFundingAttempt;
-	check(
-		terms.requestId === requestId &&
-			terms.point === txid + ':0' &&
-			/^[0-9a-f]{64}$/.test(txid) &&
-			['reserved', 'signed', 'submitted'].includes(state),
-		'Inconsistent self-funding record'
-	);
+	const { txid, state, hex } = loadAttempt(storage, requestId);
 	const unknown = {
 		txid,
 		lastStep: state,
@@ -288,7 +347,8 @@ export async function fundLndRegtestChannel(
 	options: ILndRegtestFunding,
 	storage: IWalletDataStorage
 ): Promise<string> {
-	const { core, providerSignedHex } = options;
+	const { core, providerSignedHex, receiverCommitmentPoint, readBackup } =
+		options;
 	const terms = { ...options.terms };
 	const evidence = { ...options.evidence };
 	const lnd = { ...options.lnd };
@@ -312,6 +372,23 @@ export async function fundLndRegtestChannel(
 	);
 	const observation = await observeLndOpening(lnd, terms, evidence, keys, tip);
 	check(observation.state === 'pending', 'Expected a pending opening');
+	const ep = openingEndpoint(lnd);
+	const recovery = await captureRecovery(
+		ep,
+		terms,
+		tip,
+		decode(evidence.fundingHex),
+		receiverCommitmentPoint,
+		readBackup
+	);
+	const recheckWindow = async (): Promise<void> => {
+		const current = await pendingWindow(ep, terms, tip);
+		check(
+			current.expiryHeight === recovery.expiryHeight &&
+				current.requiredConfs === recovery.requiredConfs,
+			'LND funding window changed'
+		);
+	};
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
 		'Chain tip changed during review'
@@ -321,13 +398,20 @@ export async function fundLndRegtestChannel(
 	// No await between the last check and reserving the request and coin.
 	unused();
 	const txid = terms.point.split(':')[0];
+	const persist = (key: string, value: string): void => {
+		storage.saveWalletData(key, value);
+		check(
+			storage.loadWalletData(key) === value,
+			'Failed to retain self-funding recovery data'
+		);
+	};
 	const record = (state: IFundingAttempt['state'], hex?: string): void =>
-		storage.saveWalletData(
+		persist(
 			request,
-			JSON.stringify({ state, txid, feeSat, terms, hex })
+			JSON.stringify({ state, txid, feeSat, terms, hex, recovery })
 		);
 	record('reserved');
-	storage.saveWalletData(coin, terms.requestId);
+	persist(coin, terms.requestId);
 	const [payerId, vout] = terms.payerPoint.split(':');
 	check(
 		(await core.rpc('lockunspent', [
@@ -346,6 +430,7 @@ export async function fundLndRegtestChannel(
 		providerSignedHex
 	);
 	check(current.tip === tip, 'Chain tip changed before signing');
+	await recheckWindow();
 	checkExpiry(terms);
 	const result = await core.rpc<{ complete: boolean; hex: string }>(
 		'signrawtransactionwithwallet',
@@ -374,6 +459,7 @@ export async function fundLndRegtestChannel(
 		test?.allowed === true && test.txid === txid,
 		'Core rejected the funding transaction'
 	);
+	await recheckWindow();
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
 		'Chain tip changed before publication'

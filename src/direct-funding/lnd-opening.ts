@@ -56,7 +56,7 @@ interface IActive extends IChannelRow {
 	zero_conf: boolean;
 	push_amount_sat: string;
 }
-interface IKey {
+export interface IKey {
 	raw_key_bytes: string;
 	key_loc: { key_family: number; key_index: number };
 }
@@ -68,8 +68,16 @@ export interface IOpeningSnapshot {
 		chains: { chain: string; network: string }[];
 		synced_to_chain: boolean;
 		block_hash?: string;
+		block_height?: number;
 	};
-	pending: { pending_open_channels: { channel: IPending }[] };
+	pending: {
+		pending_open_channels: {
+			channel: IPending;
+			funding_expiry_blocks?: number;
+			confirmations_until_active?: number;
+			confirmation_height?: number;
+		}[];
+	};
 	open: { channels: IActive[] };
 	fundingKey: IKey;
 	paymentKey: IKey;
@@ -87,7 +95,7 @@ function check(condition: unknown, message: string): asserts condition {
 	if (!condition) throw new Error(message);
 }
 
-function pubkey(hex: string): Buffer {
+export function pubkey(hex: string): Buffer {
 	check(
 		typeof hex === 'string' && /^0[23][a-f0-9]{64}$/.test(hex),
 		'Invalid public key'
@@ -97,7 +105,7 @@ function pubkey(hex: string): Buffer {
 	return key;
 }
 
-function localKey(key: IKey, family: number, index: number): Buffer {
+export function localKey(key: IKey, family: number, index: number): Buffer {
 	check(
 		key.key_loc.key_family === family && key.key_loc.key_index === index,
 		'Unexpected key locator'
@@ -107,7 +115,7 @@ function localKey(key: IKey, family: number, index: number): Buffer {
 	return pubkey(raw.toString('hex'));
 }
 
-function unsigned(hex: string): Transaction {
+export function unsigned(hex: string): Transaction {
 	check(
 		typeof hex === 'string' &&
 			hex.length <= 20000 &&
@@ -332,6 +340,17 @@ export async function locateOpeningKeys(
 	};
 }
 
+export function openingEndpoint(
+	options: Parameters<typeof observeLndOpening>[0]
+): IHttpEndpoint {
+	return {
+		host: options.host,
+		port: options.port ?? 8080,
+		ca: options.ca,
+		headers: { 'Grpc-Metadata-macaroon': options.macaroonHex }
+	};
+}
+
 /** Read the recipient's own TLS-authenticated LND. Uses WalletKit DeriveKey,
  * never DeriveNextKey. Throws on missing evidence, including an opening that
  * changes phase between requests. Rereading the observation is harmless. */
@@ -349,12 +368,7 @@ export async function observeLndOpening(
 ): Promise<IOpeningObservation> {
 	const expected = { ...terms };
 	const proof = { ...evidence };
-	const ep: IHttpEndpoint = {
-		host: options.host,
-		port: options.port ?? 8080,
-		ca: options.ca,
-		headers: { 'Grpc-Metadata-macaroon': options.macaroonHex }
-	};
+	const ep = openingEndpoint(options);
 	const derive = (family: number, index: number): Promise<IKey> =>
 		requestJson(ep, 'POST', '/v2/wallet/key', {
 			key_family: family,

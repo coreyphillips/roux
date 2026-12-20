@@ -107,9 +107,16 @@ export type {
 
 export {
 	fundLndRegtestChannel,
-	getLndRegtestFundingStatus
+	getLndRegtestFundingStatus,
+	getLndRegtestRecoveryStatus
 } from './direct-funding/lnd-self-funding';
 export type {
 	ILndRegtestFunding,
 	ISelfFundingTerms
 } from './direct-funding/lnd-self-funding';
+
+export type {
+	FundingRecoveryState,
+	ILndBackupFields,
+	LndBackupReader
+} from './direct-funding/lnd-recovery';

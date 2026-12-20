@@ -2,11 +2,11 @@
 
 Use a separate Bitcoin Core wallet and LND under the same owner's control. Beignet opens a v1 anchor channel and signs its own Bitcoin input first. Roux checks the opening against both local nodes. The owner can publish the transaction without sending a signature to the provider.
 
-This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The crash tests run the owner in a separate process. There is no live order service.
+This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 25 regtest cases
+## Reproduce the 35 regtest cases
 
-Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
+Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
 
 ```sh
 npm ci
@@ -19,9 +19,10 @@ ROUX_LND_OPENING_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-open
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-delayed-regtest.test.ts
 ROUX_LND_CONFLICT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-conflict-regtest.test.ts
 ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-regtest.test.ts
+ROUX_LND_PROVIDER_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-provider-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover nine cases. The last suite covers eleven owner interruptions and five races. Append `--grep races` to the last command to run just the races. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover nine cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The last suite covers ten provider interruptions. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -131,6 +132,18 @@ Each test terminates only a disposable owner child with `SIGKILL`. A new process
 | One block before cancellation, then before and after committing the cancellation observation | The first interrupted write leaves no observation. A fresh local review while still at expiry saves the checkpoint. It survives owner death and an LND restart. Six late confirmations then report `confirmed-after-cancellation`. |
 
 The nine funding tests reject a repeat with the same request ID and a fresh request for the same coin. The two published cases also follow a native force-close and sweep. The two cancellation tests never request recovery signatures. The unit tests additionally stop the process on each side of the ledger rename and inject file and directory sync failures.
+
+## If the provider disappears
+
+A disconnect tells the owner nothing about whether the provider signed. Keep the original request, funding transaction and wallet records. If the owner has already started funding, look up that attempt before doing anything else. Do not pay again, unlock the coin or treat a replacement offer as the original.
+
+The [provider tests](../tests/wire/lnd-provider-regtest.test.ts) use two independent records. Beignet reserves both outpoints in its own SQLite store before negotiation. Roux keeps the owner’s approval and payment history separately. Neither the provider’s reservation nor a status report authorizes the payer to sign.
+
+- In eight cases the provider stops before storing a verified input signature. These include the interval after Core signed and before the provider saved the reply. The provider retains the reservations and returns no offer. Roux never starts a payment. Both inputs remain unspent.
+- In two cases the provider stops after saving its exact signature, before or after delivery. A fresh process checks the stored channel, wallet lock, live inputs and witness. Only the original partial transaction passes. A backup taken before signing still blocks reuse and supplies no signature.
+- In those two signed cases the test owner independently approves the terms and verifies its own LND, backup, both inputs and the provider’s signature. Each run checks one payer signature, one submission and a native close and sweep with the provider offline. A subsequent provider review refuses to return an offer once the inputs have been spent.
+
+The test uses a local handoff. An authenticated service, safe release of unused reservations and detection of an entire wallet rolled back before the first reservation remain open.
 
 ## Monitor delayed funding
 

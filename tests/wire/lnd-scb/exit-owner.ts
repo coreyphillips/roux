@@ -10,11 +10,19 @@ import {
 import { loadAttempt } from '../../../src/direct-funding/lnd-journal';
 import type { Session } from './session';
 import { archivedExit, recoverTestOpening } from './late-close';
-import { ExitJournal, fingerprint, savedReview, Stage } from './exit-journal';
+import {
+	Advance,
+	ExitJournal,
+	fingerprint,
+	savedReview,
+	Stage
+} from './exit-journal';
 import { checkTip, reconcileExit, Observed } from './exit-chain';
 
 export interface IJob {
 	file: string;
+	walletFile: string;
+	raceAt?: Stage;
 	lnd: Session['lnd'];
 	archive?: string;
 	destination?: string;
@@ -34,6 +42,8 @@ function call<T>(method: string, params: unknown[] = []): Promise<T> {
 
 async function run({
 	file,
+	walletFile,
+	raceAt,
 	lnd,
 	archive,
 	destination: approvedDestination,
@@ -77,7 +87,7 @@ async function run({
 	};
 	const journal = new ExitJournal(
 		storage,
-		new FileStorage(file + '.wallet'),
+		new FileStorage(walletFile),
 		decision,
 		begin
 	);
@@ -92,12 +102,11 @@ async function run({
 		assert.deepEqual(listLndRegtestFundingAttempts(storage), attempts);
 		journal.check();
 	};
-	const advance = (
-		stage: Stage,
-		data: Parameters<ExitJournal['advance']>[1] = {}
-	): void => {
+	const advance: Advance = async (stage, data) => {
 		unchanged();
-		journal.advance(stage, data);
+		const commit = journal.prepare(stage, data);
+		if (stage === raceAt) await call('contend', [stage]);
+		commit();
 		stop(stage);
 	};
 	const step = journal.record?.stage;
@@ -130,11 +139,17 @@ async function run({
 					assert(previous.packet === packet, 'Changed recovery PSBT');
 					return previous.answer;
 				}
-				if (!journal.record) advance('reviewed');
-				advance(role === 'sweep' ? 'signing-sweep' : 'signing-close');
+				if (!journal.record) await advance('reviewed');
+				await advance(role === 'sweep' ? 'signing-sweep' : 'signing-close');
+				assert.deepEqual(
+					await checkTip(session, anchor),
+					reviewedTip,
+					'Changed signing tip'
+				);
+				unchanged();
 				const answer = await call<string>('signPsbt', [packet]);
 				stop('reply-' + role);
-				advance(role === 'sweep' ? 'sweep-signed' : 'close-signed', {
+				await advance(role === 'sweep' ? 'sweep-signed' : 'close-signed', {
 					[role]: { packet, answer }
 				});
 				return answer;
@@ -160,7 +175,7 @@ async function run({
 				fingerprint(journal.record?.pair) === fingerprint(pair),
 				'Changed signed pair'
 			);
-		else advance('ready', { pair });
+		else await advance('ready', { pair });
 	}
 	return reconcileExit(
 		journal,
@@ -168,6 +183,7 @@ async function run({
 		saved.hex,
 		(hex) => call('publish', [hex]),
 		stop,
+		advance,
 		unchanged
 	);
 }

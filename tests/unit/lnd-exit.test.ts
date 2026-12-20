@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import {
+	copyFileSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileStorage } from '../../src/storage';
@@ -59,6 +67,117 @@ describe('Owner and wallet recovery records', () => {
 		const stale = open();
 		open().advance('signing-sweep');
 		assert.throws(() => stale.advance('signing-sweep'), /Stale/);
+	});
+	it('allows one of four processes across two copies to reserve the sweep', async () => {
+		open(true).advance('reviewed');
+		const copy = join(root, 'copy');
+		copyFileSync(file, copy);
+		const children = [file, file, copy, copy].map((path) => {
+			const child = fork(
+				join(__dirname, 'fixtures/lnd-exit-owner.ts'),
+				[path, file + '.wallet'],
+				{
+					execArgv: [
+						'--no-strip-types',
+						'-r',
+						'ts-node/register/transpile-only'
+					]
+				}
+			);
+			const exited = once(child, 'exit');
+			const exchange = async (message: IDecision | string): Promise<string> => {
+				const response = once(child, 'message');
+				child.send(message);
+				const [outcome] = await Promise.race([response, exited]);
+				assert.equal(typeof outcome, 'string', 'Owner exited before replying');
+				return outcome;
+			};
+			return { child, exited, exchange };
+		});
+		try {
+			const prepared = await Promise.all(
+				children.map((owner) => owner.exchange(decision))
+			);
+			assert.deepEqual(prepared, ['ready', 'ready', 'ready', 'ready']);
+			const results = await Promise.all(
+				children.map((owner) => owner.exchange('commit'))
+			);
+			assert.deepEqual(results.sort(), [
+				'Lost recovery claim in owner',
+				'Lost recovery claim in owner',
+				'Lost recovery claim in wallet',
+				'won'
+			]);
+			for (const owner of children)
+				assert.deepEqual(await owner.exited, [0, null]);
+			assert.equal(open().record?.stage, 'signing-sweep');
+		} finally {
+			for (const { child } of children)
+				if (child.exitCode === null) child.kill('SIGKILL');
+			await Promise.allSettled(children.map((owner) => owner.exited));
+		}
+	});
+	it('rejects a delayed review even when a rival has already begun signing', () => {
+		const delayed = open(true).prepare('reviewed');
+		const active = open(true);
+		active.advance('reviewed');
+		active.advance('signing-sweep');
+		assert.throws(delayed, /Lost recovery claim in owner/);
+		assert.equal(open().record?.stage, 'signing-sweep');
+	});
+	it('reserves one outpoint across different requests, destinations and files', () => {
+		const other = new FileStorage(join(root, 'copy'));
+		const changed = {
+			...decision,
+			requestId: 'ef'.repeat(32),
+			destination: 'other wallet'
+		};
+		const delayed = new ExitJournal(other, wallet, changed, true).prepare(
+			'reviewed'
+		);
+		open(true).advance('reviewed');
+		assert.throws(delayed, /Lost recovery claim in wallet/);
+		assert.throws(
+			() => new ExitJournal(other, wallet, changed, false),
+			/Inconsistent wallet/
+		);
+		assert.equal(open().record?.destination, decision.destination);
+	});
+	it('keeps a stale copy from repeating an action after a saved reply', () => {
+		open(true).advance('reviewed');
+		const copy = join(root, 'copy');
+		writeFileSync(copy, readFileSync(file), { mode: 0o600 });
+		const resume = (): ExitJournal =>
+			new ExitJournal(new FileStorage(copy), wallet, decision, false);
+		const delayed = resume().prepare('signing-sweep');
+		const winner = open();
+		winner.advance('signing-sweep');
+		winner.advance('sweep-signed', { sweep: reply });
+		assert.throws(delayed, /Lost recovery claim in wallet/);
+		assert.equal(resume().record?.stage, 'signing-sweep');
+		assert.throws(() => resume().advance('signing-sweep'), /transition/);
+		winner.advance('signing-close');
+		assert.throws(resume, /Inconsistent wallet/);
+		assert.equal(open().record?.stage, 'signing-close');
+	});
+	it('leaves independent outpoints available in the same wallet', () => {
+		const other = new ExitJournal(
+			ledger,
+			wallet,
+			{
+				...decision,
+				requestId: 'ef'.repeat(32),
+				point: 'ba'.repeat(32) + ':0'
+			},
+			true
+		);
+		const first = open(true).prepare('reviewed');
+		other.advance('reviewed');
+		first();
+		open().advance('signing-sweep');
+		other.advance('signing-sweep');
+		assert.equal(open().record?.stage, 'signing-sweep');
+		other.check();
 	});
 	it('binds the decision, opening evidence, destination and exact tip', () => {
 		ready();

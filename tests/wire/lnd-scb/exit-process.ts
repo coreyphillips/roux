@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import type { Stage } from './exit-journal';
 import { fork } from 'node:child_process';
 import { join } from 'node:path';
 import type { IJob } from './exit-owner';
@@ -5,6 +7,7 @@ import type { Session } from './session';
 import type { Observed } from './exit-chain';
 
 export interface IFixture {
+	walletFile: string;
 	archive?: string;
 	destination: string;
 	signPsbt(packet: string): Promise<string>;
@@ -36,10 +39,13 @@ export function exitProcess(
 	fixture: IFixture,
 	effects: string[],
 	interrupt?: string,
-	begin = false
+	begin = false,
+	race?: { at: Stage; ready: () => Promise<void> }
 ): Promise<Observed | 'killed'> {
 	const job: IJob = {
 		file,
+		walletFile: fixture.walletFile,
+		raceAt: race?.at,
 		lnd,
 		destination: begin ? fixture.destination : undefined,
 		archive: fixture.archive,
@@ -57,6 +63,7 @@ export function exitProcess(
 		}, 90000);
 		let answer: Observed | undefined;
 		let failure: string | undefined;
+		let paused = false;
 		child.on('error', reject);
 		child.on('exit', (code, signal) => {
 			clearTimeout(timeout);
@@ -81,7 +88,12 @@ export function exitProcess(
 			const { method, params } = message;
 			try {
 				let result: unknown;
-				if (method === 'signPsbt' || method === 'publish') {
+				if (method === 'contend') {
+					assert(race && !paused);
+					assert.deepEqual(params, [race.at]);
+					paused = true;
+					await race.ready();
+				} else if (method === 'signPsbt' || method === 'publish') {
 					effects.push(method);
 					result = await fixture[method](String(params[0]));
 				} else {

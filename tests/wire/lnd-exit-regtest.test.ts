@@ -12,6 +12,7 @@ import {
 import { openingOptions, Session } from './lnd-scb/session';
 import { lock, owner, persist } from './lnd-scb/owner-process';
 import { exitProcess, IFixture } from './lnd-scb/exit-process';
+import { exerciseRaces, races } from './lnd-scb/exit-races';
 
 describe('Recover interrupted unilateral closes on stock LND', function () {
 	this.timeout(900000);
@@ -21,7 +22,8 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 		'lost-sweep',
 		'lost-close',
 		'before-close-send',
-		'before-sweep-send'
+		'before-sweep-send',
+		...races
 	] as const) {
 		it('restarts with ' + mode, async function () {
 			if (
@@ -35,7 +37,7 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 			const root = mkdtempSync(join(tmpdir(), 'roux-exit-'));
 			const file = join(root, 'ledger.json');
 			const requestId = randomBytes(32).toString('hex');
-			const checkpoint = mode === 'checkpoint';
+			const checkpoint = mode === 'checkpoint' || mode === 'race-copies';
 			const effects: string[] = [];
 			let session: Session;
 			const selfFund = async (event: Session): Promise<string | null> => {
@@ -65,6 +67,12 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 			};
 			let done = false;
 			const crashExit = async (fixture: IFixture): Promise<void> => {
+				const race = races.find((candidate) => candidate === mode);
+				if (race) {
+					await exerciseRaces(race, file, session, fixture);
+					done = true;
+					return;
+				}
 				const run = (
 					stop?: string,
 					begin = false

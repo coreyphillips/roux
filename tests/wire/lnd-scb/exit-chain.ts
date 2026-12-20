@@ -6,7 +6,7 @@ import type { ILndRegtestFunding } from '../../../src/lnd';
 import { openingEndpoint } from '../../../src/direct-funding/lnd-opening';
 import { localInfo } from '../../../src/direct-funding/lnd-recovery';
 import { checkCancellation } from './archived-opening';
-import { ExitJournal, IBlock, Stage } from './exit-journal';
+import { Advance, ExitJournal, IBlock } from './exit-journal';
 
 type Session = Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'>;
 type Publish = (hex: string) => Promise<string>;
@@ -74,6 +74,7 @@ export async function reconcileExit(
 	fundingHex: string,
 	publish: Publish,
 	stop: (step: string) => void,
+	write: Advance,
 	unchanged: () => void
 ): Promise<Observed> {
 	const { core } = session;
@@ -156,13 +157,9 @@ export async function reconcileExit(
 		if (pin) assert.deepEqual(block, pin, 'Displaced transaction');
 		return block;
 	};
-	const advance = async (
-		next: Stage,
-		fields: Parameters<ExitJournal['advance']>[1] = {}
-	): Promise<void> => {
+	const advance: Advance = async (next, fields) => {
 		await fresh();
-		journal.advance(next, fields);
-		stop(next);
+		await write(next, fields);
 	};
 	const allowed = async (tx: Transaction, expected: boolean): Promise<void> => {
 		const [result] = await core.rpc<

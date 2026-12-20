@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 54 regtest cases
+## Reproduce the 61 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
@@ -28,7 +28,7 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-histor
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six interrupted recovery cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six interrupted recoveries and seven concurrent recoveries. Append `--grep race-` to the last command to run just the seven concurrent cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -260,6 +260,30 @@ For this 144-block [relative lock](https://bips.dev/68/), Core rejects the sweep
 
 Protect the owner journal, wallet reservations, signed packets and node history as wallet data. These checks assume trusted local processes and at least one intact record of prior actions. Restoring both files to a consistent earlier version can erase that evidence. No production recovery, automatic retry or reorganization policy is implied.
 
+## Multiple processes recovering one channel
+
+For a quick check after installing dependencies, run the [four-process test](../tests/unit/lnd-exit.test.ts) without starting Core or LND. Two processes read one owner journal and two read a copy. Everyone shares one wallet file. Two writers lose at their owner journal, one loses at the wallet file and one reserves the sweep.
+
+```sh
+npx mocha --exit --timeout 20000 tests/unit/lnd-exit.test.ts --grep 'four processes'
+```
+
+The [live race tests](../tests/wire/lnd-scb/exit-races.ts) use the same receiving LND wallet and the same local reservation file across all owners of an opening. The receiver fixture supplies the path. Deriving it from an owner's journal name would let two copies use independent reservations. Each claim is specific to the funding outpoint and action, so another outpoint can still progress.
+
+Two child processes prepare conditional writes from the same prior state. A barrier holds both just before the write. The parent counts every signing and publication attempt separately for each child. A test passes only if the losing write fails at the expected store and the losing process requests no external action. A timeout or an unrelated failure fails the test.
+
+| Scenario | Expected result |
+| --- | --- |
+| One shared owner journal, original unused archive | One process wins the conditional owner write at review, each signature and each publication. |
+| Separate copies of the owner journal, retained checkpoint | Each copy can record a local intent. Only one process can reserve that step in the common wallet file. |
+| Winner dies before saving either signing reply | Release the second process after the winner exits. Its prepared write fails. A fresh owner stops at the unknown signature. |
+| Winner dies before sending either transaction | The stale process loses its claim. Without the exact transaction a restart cannot resolve the publication. |
+| Winner stays alive with a reply pending | A fresh reader stops on either signature and on either unsent transaction. After Core accepts each transaction, the reader can observe it without sending it. The original review copy stays blocked. |
+
+The two simultaneous races repeat contention at all five steps. At each step the next pair starts from the winning journal. After confirmation two independent readers must find the recovered payout without another signature or send. The four interrupted races repeat the earlier steps with a delayed contender. The last case holds back responses from the active owner while other processes inspect the current and stale records.
+
+Keep the original wallet reservations and the most advanced matching journal. A process exiting releases the file lock but leaves the reservation intact. The tests assume cooperating local processes using one trusted file per wallet on a local filesystem. Independent devices, deletion or rollback of both stores and clients that call WalletKit directly are outside this model. The reservation is enforced by the test owner. LND has no knowledge of that file.
+
 ## Remaining limits
 
-Regtest only. The experiment relies on trusted local nodes, an intact LND database and one shared ledger. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, publication by independent relays, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.
+Regtest only. The experiment relies on trusted local nodes, an intact LND database and a shared funding ledger. The recovery races also require one shared wallet reservation file. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, publication by independent relays, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.

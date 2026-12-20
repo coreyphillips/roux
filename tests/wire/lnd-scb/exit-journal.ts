@@ -2,7 +2,7 @@
  * privately. Neither the provider nor a web client receives this record. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { FileStorage } from '../../../src/storage';
+import { FileStorage, WalletDataConflict } from '../../../src/storage';
 
 export const stages = [
 	'reviewed',
@@ -113,6 +113,11 @@ function validate(row: IExit): void {
 	}
 }
 
+type Evidence = Partial<
+	Pick<IExit, 'sweep' | 'close' | 'pair' | 'inclusion' | 'payout'>
+>;
+export type Advance = (stage: Stage, data?: Evidence) => Promise<void>;
+
 const actions = [
 	'reviewed',
 	'signing-sweep',
@@ -185,12 +190,13 @@ export class ExitJournal {
 		}
 	}
 
-	advance(
-		stage: Stage,
-		data: Partial<
-			Pick<IExit, 'sweep' | 'close' | 'pair' | 'inclusion' | 'payout'>
-		> = {}
-	): void {
+	advance(stage: Stage, data?: Evidence): void {
+		this.prepare(stage, data)();
+	}
+
+	// Capture the exact comparison before either contender is released.
+	// A stale process must still lose inside the atomic store operation.
+	prepare(stage: Stage, data: Evidence = {}): () => void {
 		this.check();
 		const prior = this.current;
 		assert.equal(
@@ -204,24 +210,36 @@ export class ExitJournal {
 		validate(next);
 		const old = prior ? JSON.stringify(prior) : null;
 		const value = JSON.stringify(next);
-		this.storage.commitWalletData([
-			{ key: this.key, expected: old, value },
-			{
-				key: this.head,
-				expected: old ? fingerprint(old) : null,
-				value: fingerprint(value)
-			}
-		]);
-		if (actions.some((action) => action === stage)) {
-			this.wallet.commitWalletData([
-				{
-					key: this.head + ':' + stage,
-					expected: null,
-					value: this.reservation(stage, next)
+		const reserve = actions.some((action) => action === stage);
+		const claim = this.reservation(stage, next);
+		return () => {
+			let scope = 'owner';
+			try {
+				this.storage.commitWalletData([
+					{ key: this.key, expected: old, value },
+					{
+						key: this.head,
+						expected: old ? fingerprint(old) : null,
+						value: fingerprint(value)
+					}
+				]);
+				if (reserve) {
+					scope = 'wallet';
+					this.wallet.commitWalletData([
+						{
+							key: this.head + ':' + stage,
+							expected: null,
+							value: claim
+						}
+					]);
 				}
-			]);
-		}
-		this.current = next;
-		this.check();
+			} catch (error) {
+				if (error instanceof WalletDataConflict)
+					throw new Error('Lost recovery claim in ' + scope);
+				throw error;
+			}
+			this.current = JSON.parse(value);
+			this.check();
+		};
 	}
 }

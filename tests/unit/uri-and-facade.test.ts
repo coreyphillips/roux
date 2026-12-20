@@ -81,7 +81,10 @@ describe('FileStorage', () => {
 		expect(b.loadWalletData('k')).to.equal('v1');
 		expect(b.loadWalletData('j')).to.equal('v2');
 		expect(fs.statSync(file).mode & 0o777).to.equal(0o600);
-		expect(fs.readdirSync(path.dirname(file))).to.deep.equal(['roux.json']);
+		expect(fs.readdirSync(path.dirname(file)).sort()).to.deep.equal([
+			'roux.json',
+			'roux.json.roux-lock'
+		]);
 		fs.rmSync(dir, { recursive: true });
 	});
 });

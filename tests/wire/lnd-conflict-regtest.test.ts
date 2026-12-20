@@ -112,6 +112,7 @@ describe('Conflicting stock LND funding on regtest', function () {
 				}
 				assert.deepEqual(writes, [
 					'lockunspent',
+					'lockunspent',
 					'signrawtransactionwithwallet',
 					'sendrawtransaction'
 				]);

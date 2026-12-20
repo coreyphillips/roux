@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { fork, spawnSync } from 'node:child_process';
+import {
+	linkSync,
+	symlinkSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FileStorage, MemoryStorage } from '../../src/storage';
+import { FileStorage, IWalletChange, MemoryStorage } from '../../src/storage';
 import {
 	assertUnused,
 	listLndRegtestFundingAttempts,
@@ -93,7 +101,10 @@ describe('LND funding journal', function () {
 				);
 				assert.equal(restored.loadWalletData('unrelated'), 'preserve');
 				if (boundary !== 'before')
-					assert.deepEqual(readdirSync(root), ['ledger.json']);
+					assert.deepEqual(readdirSync(root).sort(), [
+						'ledger.json',
+						'ledger.json.roux-lock'
+					]);
 				restored.saveWalletData('other', 'still usable');
 				assert.equal(
 					restored.loadWalletData('request'),
@@ -101,6 +112,109 @@ describe('LND funding journal', function () {
 				);
 			}
 		);
+	}
+	it('blocks both kinds of writer across rename and releases the lock on death', async () => {
+		const child = fork(
+			join(__dirname, 'fixtures/lnd-journal-crash.cjs'),
+			[file, 'hold'],
+			{
+				execArgv: ['--no-strip-types', '-r', 'ts-node/register/transpile-only']
+			}
+		);
+		const exit = once(child, 'exit');
+		try {
+			const [stage] = await Promise.race([once(child, 'message'), exit]);
+			assert.equal(stage, 'replaced');
+			assert.equal(wallet.loadWalletData('coin'), 'owner');
+			const bytes = readFileSync(file);
+			assert.throws(
+				() => wallet.saveWalletData('other', 'busy'),
+				/database is locked/
+			);
+			assert.throws(
+				() =>
+					wallet.commitWalletData([
+						{ key: 'coin', expected: null, value: 'busy' }
+					]),
+				/database is locked/
+			);
+			assert.deepEqual(readFileSync(file), bytes);
+		} finally {
+			child.kill('SIGKILL');
+			assert.deepEqual(await exit, [null, 'SIGKILL']);
+		}
+		assert.throws(
+			() =>
+				wallet.commitWalletData([
+					{ key: 'coin', expected: null, value: 'stale' }
+				]),
+			/changed/
+		);
+		wallet.saveWalletData('other', 'ok');
+		assert.equal(wallet.loadWalletData('request'), 'reserved');
+		assert.equal(wallet.loadWalletData('coin'), 'owner');
+		assert.equal(wallet.loadWalletData('other'), 'ok');
+	});
+
+	it('rejects links that could split a wallet or replace the lock', () => {
+		const alias = join(root, 'alias.json');
+		symlinkSync(file, alias);
+		assert.throws(
+			() => new FileStorage(alias).saveWalletData('k', 'x'),
+			/links/
+		);
+		assert.throws(() => new FileStorage(file + '.roux-lock'), /Reserved/);
+		linkSync(file, join(root, 'copy.json'));
+		assert.throws(() => wallet.saveWalletData('k', 'x'), /links/);
+		assert.equal(wallet.loadWalletData('unrelated'), 'preserve');
+	});
+
+	for (const race of [
+		'coin',
+		'request',
+		'independent before',
+		'independent after'
+	]) {
+		it('preserves competing reservations for ' + race, () => {
+			const otherId = race === 'request' ? requestId : '55'.repeat(32);
+			const otherTx = '66'.repeat(32);
+			const other = {
+				...initial,
+				txid: otherTx,
+				terms: {
+					...initial.terms,
+					requestId: otherId,
+					point: otherTx + ':0',
+					payerPoint:
+						race === 'coin' ? initial.terms.payerPoint : '77'.repeat(32) + ':1'
+				}
+			};
+			// Force both sides of the comparison and readback boundary.
+			let first = true;
+			class Interleaved extends FileStorage {
+				commitWalletData(changes: readonly IWalletChange[]): void {
+					const inject = first;
+					first = false;
+					if (inject && race !== 'independent after')
+						reserveFunding(wallet, other);
+					super.commitWalletData(changes);
+					if (inject && race === 'independent after')
+						reserveFunding(wallet, other);
+				}
+			}
+			const reserve = (): ReturnType<typeof reserveFunding> =>
+				reserveFunding(new Interleaved(file), initial);
+			if (race.startsWith('independent')) {
+				reserve()('signing');
+				assert.equal(loadAttempt(wallet, requestId).state, 'signing');
+				assert.equal(listLndRegtestFundingAttempts(wallet).length, 2);
+			} else {
+				assert.throws(reserve, /already attempted/);
+				assert.equal(listLndRegtestFundingAttempts(wallet).length, 1);
+			}
+			assert.equal(loadAttempt(wallet, otherId).txid, otherTx);
+			assert.equal(wallet.loadWalletData('unrelated'), 'preserve');
+		});
 	}
 	it('discovers each step after reopening and keeps the signed bytes and backup private', () => {
 		const next = reserveFunding(wallet, initial);

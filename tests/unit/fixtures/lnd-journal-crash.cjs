@@ -27,6 +27,11 @@ fs.renameSync = (from, to) => {
 	if (boundary === 'before') process.kill(process.pid, 'SIGKILL');
 	rename(from, to);
 	replaced = true;
+	if (boundary === 'hold') {
+		process.send('replaced');
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+		assert.fail('Parent did not interrupt the writer');
+	}
 	if (boundary === 'after') process.kill(process.pid, 'SIGKILL');
 };
 try {

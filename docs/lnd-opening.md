@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The crash tests run the owner in a separate process. There is no live order service.
 
-## Reproduce the 17 regtest cases
+## Reproduce the 25 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
 
@@ -21,7 +21,7 @@ ROUX_LND_CONFLICT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-con
 ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover seven cases. The last suite covers ten owner interruptions described below. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover nine cases. The last suite covers eleven owner interruptions and five races. Append `--grep races` to the last command to run just the races. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -43,7 +43,7 @@ The `roux/lnd` entry point separates observation, an explicit regtest spend and 
 2. Approve the two identities, channel point, payer coin, capacity, starting balance, reserve ceiling, miner fee ceiling and expiry locally. Use lowercase compressed public keys, display outpoints such as `txid:0`, integer sats, Unix milliseconds and a fresh random 32-byte request ID in lowercase hex. Never construct approval by copying a provider response.
 3. Use `observeLndOpening` to check the pending or initial active balance. A pending row alone omits the funding script. The observer reconstructs that script from the two funding keys, verifies LND's signature on the provider commitment and matches the anchored payout to LND's own payment key. An observation alone cannot trigger a payment.
 4. Supply exact local indices to the observer or a bounded search such as `{ start: { funding: 0, payment: 0 }, count: 4 }`. Roux searches each family separately and derives at most 64 candidates per family. It never advances key indices. A used wallet needs local hints that cover its actual keys. The offline test advances each family by a different amount during setup.
-5. Only `fundLndRegtestChannel` initiates a spend. Use a trusted, wallet-scoped Core RPC connection and single-writer durable storage. The function requires a pending opening at the same chain tip. It checks [both unspent outputs](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/), wallet ownership, provider contribution, miner fee and provider signature. Before signing it verifies and stores the recovery data described below. It records the request and coin, [locks the payer coin](https://bitcoincore.org/en/doc/30.0.0/rpc/wallet/lockunspent/), then reads both inputs again. The local wallet signs last. Roux verifies both SIGHASH_ALL witnesses, stores the signed bytes and runs [testmempoolaccept](https://bitcoincore.org/en/doc/30.0.0/rpc/rawtransactions/testmempoolaccept/) before local broadcast.
+5. Only `fundLndRegtestChannel` initiates a spend. Use a trusted, wallet-scoped Core RPC connection and a durable ledger shared by all processes using that wallet. The function requires a pending opening at the same chain tip. It checks [both unspent outputs](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/), wallet ownership, provider contribution, miner fee and provider signature. Before signing it verifies and stores the recovery data described below. It records the request and coin, [locks the payer coin](https://bitcoincore.org/en/doc/30.0.0/rpc/wallet/lockunspent/), then reads both inputs again. The local wallet signs last. Roux verifies both SIGHASH_ALL witnesses, stores the signed bytes and runs [testmempoolaccept](https://bitcoincore.org/en/doc/30.0.0/rpc/rawtransactions/testmempoolaccept/) before local broadcast.
 
 ## Save a verified opening before signing
 
@@ -86,11 +86,35 @@ The caller supplies the existing path, local RPC connections and review UI. Thes
 
 An output can be `mempool`, `confirmed` or `unknown`. A missing output can also mean a conflict, reorg or closed channel. Never infer permission to retry or unlock from absence. The helper refuses reuse of the request or coin. A failed attempt can leave a persistent wallet lock. This experiment has no automatic cancellation, lock release, replay or replacement payment.
 
-### Storage contract
+### Coordinate attempts from the same wallet
 
-Use one writer per ledger file, including any other code sharing the file. The self-funding writer requires `commitWalletData(changes)`. A custom store must check each expected old value, commit every new value together, and report any durability error. An expected value of `null` requires an absent key. Plain single-row stores cannot initiate a new opening. The reader still accepts the earlier storage interface.
+Use **one private ledger per payer wallet and network** on a local POSIX filesystem. Upgrade all writers together. A second window should look up the existing request, even if the first window closed. An error or a timeout never frees a request or a coin.
 
-`FileStorage` writes the batch to an exclusive owner-only temporary file in the same directory, [syncs the file](https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncsyncfd), renames it over the ledger and syncs the directory. It then reads the committed rows back before continuing. Ignore leftover temporary files after a crash and keep them private. A failure after rename can leave the new ledger visible. Stop and reconcile the original request on any error. These tests cover process interruption on a local filesystem. They do not establish hardware power-loss guarantees or serialize independent processes.
+1. **Reserve in the ledger.** The request ID and payer outpoint must both be unused. The index, request, recovery evidence and coin mapping commit together before any wallet mutation. If an unrelated request extends the index first, Roux can rebuild the batch up to three times after a rejected comparison. It never repeats a wallet call or a write with an uncertain outcome.
+2. **Claim in Core.** A [persistent lock can also cover an already locked coin](https://github.com/bitcoin/bitcoin/blob/v30.0/src/wallet/rpc/coins.cpp#L300-L319). Roux first requests a nonpersistent lock, which rejects an existing lock. It immediately [makes the lock persistent](https://bitcoincore.org/en/doc/30.0.0/rpc/wallet/lockunspent/) without unlocking. If either step fails, stop at `reserved`. A crash between calls may leave only an in-memory wallet lock. The ledger still blocks another attempt.
+3. **Recheck before each action.** Roux looks for the selected outpoint in `listlockunspent` before signing and again before publication. If the lock is missing, keep the saved step and stop. Wallet locks have no owner token. Another client with wallet access can remove or replace a lock or explicitly spend the coin. A wallet check and the next RPC are separate operations.
+
+#### Storage contract
+
+`FileStorage` uses [Node's built-in SQLite](https://nodejs.org/api/sqlite.html) to hold a [write transaction](https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions) on a stable sibling file named `<ledger>.roux-lock`. It stores no wallet data there. **Leave that file in place.** A busy writer waits up to two seconds for the lock and fails if it cannot acquire it. Process exit releases the OS lock. The durable reservation in the JSON ledger survives.
+
+Both ordinary saves and conditional batches acquire the lock before reading, then write a private temporary file, [sync it](https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncsyncfd), rename it and sync the parent directory. No RPC runs under that lock. Readers see complete replacements. A failure after rename can leave the new ledger visible. Keep leftover temporary files private. Use regular files without links. Avoid network filesystems, independent copies and writers that bypass the lock.
+
+Custom stores must serialize `commitWalletData(changes)` against all writers, check every expected value and commit the entire batch durably or throw. An expected value of `null` requires an absent key. Only a definite comparison failure with no changes may throw `WalletDataConflict`. A store without conditional writes can still read the journal. Serializing individual file writes does not make other workflows such as swaps safe for simultaneous use.
+
+#### What the races test
+
+Two independent owner processes each complete the local review. For a shared ledger, the parent releases them together at their last tip check before reservation. For the separate-ledger test, the parent holds both at the first wallet claim. The harness counts payer RPCs and checks the transaction presented for signing.
+
+| Race | Expected outcome |
+| --- | --- |
+| Same request and opening | One reservation, one signature and one submission. The other owner makes no wallet mutation. |
+| New request for the same coin, winner dies after reservation | One `reserved` record. Neither process reaches the wallet lock. |
+| Two providers and two different pending openings, winner dies immediately after signing | Only the winning transaction reaches the signer. The shared ledger records `signing`. Neither transaction is submitted. The coin remains locked after the payer wallet reloads. |
+| Winner dies after Core accepts submission | A fresh owner finds `publishing` and matches the saved bytes to the mempool. Both published races also verify the native close and sweep. |
+| Two different openings with separate ledgers and the same live Core wallet | Both ledgers record a reservation. Core rejects one claim. Only one signature is requested. Reloading the wallet preserves the lock. This checks an extra safeguard. Separate ledgers cannot provide a common history. |
+
+The opening suite also removes the lock from another client immediately before each lock check. Loss before signing prevents a signature. Loss before publication leaves the signed transaction unsubmitted. Both retain the reservation. File tests hold a writer across rename, check that ordinary and conditional writes time out, kill the holder and verify the next writer respects the saved coin.
 
 ### Forced shutdown tests
 
@@ -98,7 +122,7 @@ Each test terminates only a disposable owner child with `SIGKILL`. A new process
 
 | Stop point | Expected result |
 | --- | --- |
-| Immediately before and after the wallet lock | Both restart at `reserved`. The local reservation survives in both cases. Core holds the lock only after the RPC. |
+| Before the claim, after the claim and after persisting the lock | All three restart at `reserved`. Core holds the lock only after the claim. |
 | Immediately before and after wallet signing | Both restart at `signing`. No funding transaction was submitted. |
 | After saving the verified bytes | The restart finds `signed` and retains the exact bytes. |
 | Immediately before and after submission | Both restart at `publishing`. Only the second run finds the transaction in Core's mempool. |
@@ -106,7 +130,7 @@ Each test terminates only a disposable owner child with `SIGKILL`. A new process
 | One block before cancellation, offline until late confirmation | No trusted observation exists. The monitor reports `unresolved`. |
 | One block before cancellation, then before and after committing the cancellation observation | The first interrupted write leaves no observation. A fresh local review while still at expiry saves the checkpoint. It survives owner death and an LND restart. Six late confirmations then report `confirmed-after-cancellation`. |
 
-The eight funding tests reject a repeat with the same request ID and a fresh request for the same coin. The two published cases also follow a native force-close and sweep. The two cancellation tests never request recovery signatures. The unit tests additionally stop the process on each side of the ledger rename and inject file and directory sync failures.
+The nine funding tests reject a repeat with the same request ID and a fresh request for the same coin. The two published cases also follow a native force-close and sweep. The two cancellation tests never request recovery signatures. The unit tests additionally stop the process on each side of the ledger rename and inject file and directory sync failures.
 
 ## Monitor delayed funding
 
@@ -148,4 +172,4 @@ Only the test harness has access to WalletKit signing. In the separate run with 
 
 ## Remaining limits
 
-Regtest only. The experiment relies on trusted local nodes, an intact LND database and a single ledger writer. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, delayed publication, a channel that has updated, concurrent writers, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.
+Regtest only. The experiment relies on trusted local nodes, an intact LND database and one shared ledger. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, delayed publication, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.

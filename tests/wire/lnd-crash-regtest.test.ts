@@ -21,7 +21,14 @@ interface ISummary {
 	status: ILndRegtestRecoveryStatus;
 	checkpoint: ILndRegtestRecoveryStatus | null;
 }
+interface IRacer {
+	atWallet: boolean;
+	outcome?: 'submitted' | 'blocked' | 'killed';
+	ready: () => Promise<void>;
+}
+
 interface IMessage {
+	outcome?: IRacer['outcome'];
 	method: string;
 	params: unknown[];
 	summary?: ISummary;
@@ -32,7 +39,8 @@ function owner(
 	session: Session,
 	writes: string[],
 	stop: string,
-	requestId?: string
+	requestId?: string,
+	racer?: IRacer
 ): Promise<ISummary | undefined> {
 	const { core, ...opening } = session;
 	return new Promise((resolve, reject) => {
@@ -51,6 +59,13 @@ function owner(
 		child.on('exit', (code, signal) => {
 			clearTimeout(timeout);
 			if (timedOut) return reject(new Error('Timed out waiting for owner'));
+			if (racer) {
+				if (signal === 'SIGKILL' && stop !== 'complete')
+					racer.outcome = 'killed';
+				else if (code !== 0 || !racer.outcome)
+					return reject(new Error('Unexpected race exit ' + (signal ?? code)));
+				return resolve(undefined);
+			}
 			if (stop === 'restart' ? code === 0 && summary : signal === 'SIGKILL')
 				resolve(summary);
 			else
@@ -62,7 +77,11 @@ function owner(
 		});
 		child.on(
 			'message',
-			async ({ method, params, summary: result }: IMessage) => {
+			async ({ method, params, summary: result, outcome }: IMessage) => {
+				if (outcome && racer) {
+					racer.outcome = outcome;
+					return;
+				}
 				if (result) {
 					summary = result;
 					return;
@@ -75,10 +94,31 @@ function owner(
 							'sendrawtransaction'
 						].includes(method)
 					)
-						writes.push(method);
+						writes.push(
+							method === lock && params[2] === true ? persist : method
+						);
+					if (racer?.atWallet && method === lock && params[2] === false)
+						await racer.ready();
 					const reply = await core.rpc(method, params);
+					// Hold each process at its last tip check before reservation.
+					if (
+						racer &&
+						!racer.atWallet &&
+						method === 'getbestblockhash' &&
+						writes.length === 0
+					)
+						await racer.ready();
 					child.send({ result: reply });
 				} catch (error) {
+					if (
+						racer &&
+						method === lock &&
+						params[2] === false &&
+						/output already locked/.test(error.message)
+					) {
+						child.send({ failed: true });
+						return;
+					}
 					reject(error);
 					child.kill('SIGKILL');
 				}
@@ -89,23 +129,26 @@ function owner(
 			stop,
 			lnd: session.lnd,
 			opening: requestId ? opening : undefined,
+			racing: !!racer,
 			requestId
 		});
 	});
 }
 
 const lock = 'lockunspent';
+const persist = 'persist-lock';
 const sign = 'signrawtransactionwithwallet';
 const send = 'sendrawtransaction';
 const cases = [
 	['before-' + lock, 'reserved', []],
 	['after-' + lock, 'reserved', [lock]],
-	['before-' + sign, 'signing', [lock]],
-	['after-' + sign, 'signing', [lock, sign]],
-	['saved-signed', 'signed', [lock, sign]],
-	['before-' + send, 'publishing', [lock, sign]],
-	['after-' + send, 'publishing', [lock, sign, send]],
-	['saved-submitted', 'submitted', [lock, sign, send]]
+	['after-' + persist, 'reserved', [lock, persist]],
+	['before-' + sign, 'signing', [lock, persist]],
+	['after-' + sign, 'signing', [lock, persist, sign]],
+	['saved-signed', 'signed', [lock, persist, sign]],
+	['before-' + send, 'publishing', [lock, persist, sign]],
+	['after-' + send, 'publishing', [lock, persist, sign, send]],
+	['saved-submitted', 'submitted', [lock, persist, sign, send]]
 ] as const;
 
 describe('Owner process interruption with stock LND', function () {
@@ -119,7 +162,7 @@ describe('Owner process interruption with stock LND', function () {
 			const root = mkdtempSync(join(tmpdir(), 'roux-crash-'));
 			const file = join(root, 'ledger.json');
 			const requestId = randomBytes(32).toString('hex');
-			const submitted = expected.length === 3;
+			const submitted = expected.length === 4;
 			const writes: string[] = [];
 			const selfFund = async (event: Session): Promise<string | null> => {
 				await owner(file, event, writes, boundary, requestId);
@@ -170,6 +213,147 @@ describe('Owner process interruption with stock LND', function () {
 					expectUnpublished: !submitted
 				});
 				assert.deepEqual(writes, expected);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
+		});
+	}
+
+	// Signing races use two different pending channels. The two owner
+	// processes stay live until the winner completes or dies at the boundary.
+	const races = [
+		[
+			'same request',
+			'complete',
+			'submitted',
+			['claim', 'persist', 'sign', 'publish']
+		],
+		['different requests', 'saved-reserved', 'reserved', []],
+		[
+			'different requests',
+			'after-' + sign,
+			'signing',
+			['claim', 'persist', 'sign']
+		],
+		[
+			'different requests',
+			'after-' + send,
+			'publishing',
+			['claim', 'persist', 'sign', 'publish']
+		],
+		[
+			'separate ledgers',
+			'after-' + sign,
+			'signing',
+			['claim', 'claim', 'persist', 'sign']
+		]
+	] as const;
+	for (const [scenario, stop, lastStep, expectedPayerCalls] of races) {
+		it('races ' + scenario + ' at ' + stop, async function () {
+			if (process.env.ROUX_LND_CRASH_REGTEST !== '1') return this.skip();
+			const {
+				runExternalFundingRegtest
+			} = require('../../node_modules/beignet/scripts/regtest-live/external-funding-lnd');
+			const root = mkdtempSync(join(tmpdir(), 'roux-race-'));
+			const shared = scenario !== 'separate ledgers';
+			const published = lastStep === 'submitted' || lastStep === 'publishing';
+			const selfFund = async (
+				primary: Session,
+				competing?: Session
+			): Promise<string | null> => {
+				assert.equal(!!competing, lastStep === 'signing');
+				const openings = [primary, competing ?? primary];
+				if (competing) {
+					assert.notEqual(primary.point, competing.point);
+					assert.equal(primary.payerPoint, competing.payerPoint);
+					assert.notEqual(primary.provider, competing.provider);
+				}
+				const files = [
+					join(root, 'ledger.json'),
+					join(root, shared ? 'ledger.json' : 'other.json')
+				];
+				const ids = files.map(() => randomBytes(32).toString('hex'));
+				if (scenario === 'same request') ids[1] = ids[0];
+				let waiting = 0;
+				let release: () => void;
+				const gate = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				const ready = (): Promise<void> => {
+					if (++waiting === 2) release();
+					return gate;
+				};
+				const racers: IRacer[] = files.map(() => ({
+					ready,
+					atWallet: !shared
+				}));
+				const writes: string[][] = [[], []];
+				await Promise.all(
+					racers.map((racer, i) =>
+						owner(files[i], openings[i], writes[i], stop, ids[i], racer)
+					)
+				);
+				assert.equal(waiting, 2);
+				const winner = racers.findIndex((racer) => racer.outcome !== 'blocked');
+				assert(winner >= 0);
+				const other = 1 - winner;
+				assert.equal(
+					racers[winner].outcome,
+					stop === 'complete' ? 'submitted' : 'killed'
+				);
+				assert.equal(racers[other].outcome, 'blocked');
+				assert.deepEqual(writes[other], shared ? [] : [lock]);
+				const event = openings[winner];
+				const file = files[winner];
+				const bytes = readFileSync(file);
+				const observed = await owner(file, event, writes[winner], 'restart');
+				assert(observed);
+				const txid = event.point.split(':')[0];
+				assert.deepEqual(observed.attempt, {
+					requestId: ids[winner],
+					txid,
+					lastStep
+				});
+				assert.equal(
+					observed.funding.output,
+					published ? 'mempool' : 'unknown'
+				);
+				if (published)
+					assert.equal(
+						loadAttempt(new FileStorage(file), ids[winner]).hex,
+						await event.core.rpc('getrawtransaction', [txid])
+					);
+				if (!shared)
+					assert.deepEqual(
+						listLndRegtestFundingAttempts(new FileStorage(files[other])),
+						[
+							{
+								requestId: ids[other],
+								txid: openings[other].point.split(':')[0],
+								lastStep: 'reserved'
+							}
+						]
+					);
+				for (const id of [ids[other], randomBytes(32).toString('hex')])
+					await assert.rejects(
+						fundLndRegtestChannel(
+							openingOptions(openings[other], id),
+							new FileStorage(file)
+						),
+						/already attempted/
+					);
+				assert.deepEqual(readFileSync(file), bytes);
+				return published ? txid : null;
+			};
+			try {
+				await runExternalFundingRegtest(undefined, {
+					selfFund,
+					recoverOffline: true,
+					expectUnpublished: !published,
+					checkPersistentLock: lastStep === 'signing',
+					competingOpening: lastStep === 'signing',
+					expectedPayerCalls
+				});
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}
@@ -244,7 +428,7 @@ describe('Owner process interruption with stock LND', function () {
 								'restart'
 						  ]
 				);
-				assert.deepEqual(writes, [lock, sign, send]);
+				assert.deepEqual(writes, [lock, persist, sign, send]);
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}

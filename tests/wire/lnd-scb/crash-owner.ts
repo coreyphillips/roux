@@ -17,6 +17,7 @@ type Job = {
 	lnd: Session['lnd'];
 	opening?: Omit<Session, 'core'>;
 	requestId?: string;
+	racing?: boolean;
 };
 
 async function run(job: Job): Promise<void> {
@@ -44,16 +45,37 @@ async function run(job: Job): Promise<void> {
 				});
 				process.send!({ method, params });
 			});
-			stop('after-' + method);
+			stop(
+				'after-' +
+					(method === 'lockunspent' && params[2] === true
+						? 'persist-lock'
+						: method)
+			);
 			return result;
 		}
 	};
 	if (job.opening && job.requestId) {
-		await fundLndRegtestChannel(
-			openingOptions({ ...job.opening, core }, job.requestId),
-			storage
-		);
-		throw new Error('Expected owner interruption during funding');
+		try {
+			const txid = await fundLndRegtestChannel(
+				openingOptions({ ...job.opening, core }, job.requestId),
+				storage
+			);
+			assert.equal(
+				job.stop,
+				'complete',
+				'Expected owner interruption during funding'
+			);
+			assert.equal(txid + ':0', job.opening.point);
+			process.send!({ outcome: 'submitted' }, () => process.disconnect());
+		} catch (err) {
+			if (
+				!job.racing ||
+				!/already attempted|Regtest RPC failed: lockunspent/.test(err.message)
+			)
+				throw err;
+			process.send!({ outcome: 'blocked' }, () => process.disconnect());
+		}
+		return;
 	}
 	// Recovery starts with the ledger and local connections only.
 	const attempts = listLndRegtestFundingAttempts(storage);

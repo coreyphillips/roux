@@ -8,10 +8,12 @@ import {
 	fundLndRegtestChannel,
 	getLndRegtestFundingStatus,
 	getLndRegtestRecoveryStatus,
+	listLndRegtestFundingAttempts,
 	ILndRegtestFunding,
 	IOpeningTerms,
 	observeLndOpening
 } from '../../src/lnd';
+import { openingOptions, Session } from './lnd-scb/session';
 import { readBackup } from './lnd-scb/reader';
 import { FileStorage } from '../../src/storage';
 
@@ -219,8 +221,11 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 					phases,
 					recoverOffline ? ['pending'] : ['pending', 'active']
 				);
+				assert.equal(
+					calls.filter((method) => method === 'lockunspent').length,
+					2
+				);
 				for (const method of [
-					'lockunspent',
 					'signrawtransactionwithwallet',
 					'testmempoolaccept',
 					'sendrawtransaction'
@@ -231,5 +236,84 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				rmSync(dir, { recursive: true, force: true });
 			}
 		});
+	}
+
+	for (const boundary of ['signing', 'publishing'] as const) {
+		it(
+			'stops if another wallet client removes the coin lock before ' + boundary,
+			async function () {
+				if (process.env.ROUX_LND_OPENING_REGTEST !== '1') return this.skip();
+				const {
+					runExternalFundingRegtest
+				} = require('../../node_modules/beignet/scripts/regtest-live/external-funding-lnd');
+				const dir = mkdtempSync(join(tmpdir(), 'roux-unlocked-'));
+				const ledger = new FileStorage(join(dir, 'ledger.json'));
+				const selfFund = async (event: Session): Promise<null> => {
+					const requestId = randomBytes(32).toString('hex');
+					const options = openingOptions(event, requestId);
+					const calls: string[] = [];
+					let checks = 0;
+					options.core = {
+						async rpc<T>(method: string, params?: unknown[]): Promise<T> {
+							if (
+								method === 'listlockunspent' &&
+								++checks === (boundary === 'signing' ? 1 : 2)
+							) {
+								// A separate client deliberately removes the disposable lock.
+								const [id, n] = event.payerPoint.split(':');
+								assert.equal(
+									await event.core.rpc('lockunspent', [
+										true,
+										[{ txid: id, vout: Number(n) }]
+									]),
+									true
+								);
+							}
+							if (
+								[
+									'lockunspent',
+									'signrawtransactionwithwallet',
+									'sendrawtransaction'
+								].includes(method)
+							)
+								calls.push(method);
+							return event.core.rpc<T>(method, params);
+						}
+					};
+					await assert.rejects(
+						fundLndRegtestChannel(options, ledger),
+						/coin lock missing/
+					);
+					assert.deepEqual(listLndRegtestFundingAttempts(ledger), [
+						{
+							requestId,
+							txid: event.point.split(':')[0],
+							lastStep: boundary
+						}
+					]);
+					await assert.rejects(
+						fundLndRegtestChannel(options, ledger),
+						/already attempted/
+					);
+					assert.deepEqual(calls, [
+						'lockunspent',
+						'lockunspent',
+						...(boundary === 'publishing'
+							? ['signrawtransactionwithwallet']
+							: [])
+					]);
+					return null;
+				};
+				try {
+					await runExternalFundingRegtest(undefined, {
+						selfFund,
+						recoverOffline: true,
+						expectUnpublished: true
+					});
+				} finally {
+					rmSync(dir, { recursive: true, force: true });
+				}
+			}
+		);
 	}
 });

@@ -2,6 +2,7 @@
 import {
 	IWalletChange,
 	IWalletDataStorage,
+	WalletDataConflict,
 	isEphemeralStorage
 } from '../storage';
 import type { IRecoveryRecord } from './lnd-recovery';
@@ -52,12 +53,24 @@ function requestIds(raw: string | null): string[] {
 	return ids;
 }
 
+function extendsIndex(before: string, after: string | null): boolean {
+	const expected = requestIds(before);
+	const actual = requestIds(after);
+	return (
+		actual.length > expected.length &&
+		expected.every((id, i) => actual[i] === id)
+	);
+}
+
 function commit(storage: IWalletDataStorage, changes: IWalletChange[]): void {
 	if (isEphemeralStorage(storage) || !storage.commitWalletData)
 		throw new Error('Self-funding needs durable atomic storage');
 	storage.commitWalletData(changes);
 	for (const { key, value } of changes) {
-		if (storage.loadWalletData(key) !== value)
+		const stored = storage.loadWalletData(key);
+		if (stored === value) continue;
+		// An unrelated coin may already have appended another request.
+		if (key !== indexKey || !extendsIndex(value, stored))
 			throw new Error('Failed to retain self-funding recovery data');
 	}
 }
@@ -119,24 +132,40 @@ export function reserveFunding(
 	const { requestId, payerPoint } = initial.terms;
 	const key = requestKey(requestId);
 	const coin = coinKey(payerPoint);
-	assertUnused(storage, initial.terms);
-	// A damaged reservation must not silently free a previously indexed coin.
-	listLndRegtestFundingAttempts(storage);
-	const raw = storage.loadWalletData(indexKey);
-	const ids = requestIds(raw);
-	if (ids.includes(requestId))
-		throw new Error('Missing indexed self-funding record');
 	const reservation = { key: coin, value: requestId };
 	let previous = JSON.stringify({ ...initial, state: 'reserved' });
-	commit(storage, [
-		{
-			key: indexKey,
-			expected: raw,
-			value: JSON.stringify([...ids, requestId])
-		},
-		{ key, expected: null, value: previous },
-		{ ...reservation, expected: null }
-	]);
+	for (let conflicts = 0; ; conflicts++) {
+		assertUnused(storage, initial.terms);
+		const raw = storage.loadWalletData(indexKey);
+		const ids = requestIds(raw);
+		// Check every previously indexed coin before extending this snapshot.
+		listLndRegtestFundingAttempts(storage);
+		if (ids.includes(requestId)) {
+			assertUnused(storage, initial.terms);
+			throw new Error('Missing indexed self-funding record');
+		}
+		try {
+			commit(storage, [
+				{
+					key: indexKey,
+					expected: raw,
+					value: JSON.stringify([...ids, requestId])
+				},
+				{ key, expected: null, value: previous },
+				{ ...reservation, expected: null }
+			]);
+			break;
+		} catch (error) {
+			// Only rebase a rejected comparison on a strictly longer index.
+			// A failed flush or readback could already have committed.
+			if (
+				!(error instanceof WalletDataConflict) ||
+				conflicts >= 3 ||
+				!extendsIndex(raw ?? '[]', storage.loadWalletData(indexKey))
+			)
+				throw error;
+		}
+	}
 	let next = 1;
 	let hex: string | undefined;
 	return (state, signedHex): void => {

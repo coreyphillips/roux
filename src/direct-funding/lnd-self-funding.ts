@@ -401,7 +401,16 @@ async function readFundingOutput(
 	};
 }
 
-/** Single-writer regtest experiment. The caller authorizes one exact opening.
+async function checkCoinLock(core: Core, payerPoint: string): Promise<void> {
+	const locks =
+		await core.rpc<{ txid: string; vout: number }[]>('listlockunspent');
+	check(
+		locks.some(({ txid, vout }) => txid + ':' + vout === payerPoint),
+		'Payer coin lock missing. Reconcile the original transaction'
+	);
+}
+
+/** Regtest only. Share one durable ledger per payer wallet. The caller authorizes one exact opening.
  * Core signs last and publishes locally. No witness goes back to the peer.
  * An interrupted attempt requires reconciliation, never a second signature. */
 export async function fundLndRegtestChannel(
@@ -454,13 +463,16 @@ export async function fundLndRegtestChannel(
 	const txid = terms.point.split(':')[0];
 	const record = reserveFunding(storage, { txid, feeSat, terms, recovery });
 	const [payerId, vout] = terms.payerPoint.split(':');
+	const coins = [{ txid: payerId, vout: Number(vout) }];
+	// A persistent lock alone also succeeds on an already locked coin.
+	// Claim exclusively first, then persist without unlocking in between.
 	check(
-		(await core.rpc('lockunspent', [
-			false,
-			[{ txid: payerId, vout: Number(vout) }],
-			true
-		])) === true,
-		'Could not reserve the selected coin'
+		(await core.rpc('lockunspent', [false, coins, false])) === true,
+		'Could not claim the selected coin'
+	);
+	check(
+		(await core.rpc('lockunspent', [false, coins, true])) === true,
+		'Could not persist the selected coin lock'
 	);
 	// Key discovery can span several RPCs. Read both coins again after
 	// reserving the payer coin. A mempool spend need not change the tip.
@@ -473,6 +485,7 @@ export async function fundLndRegtestChannel(
 	check(current.tip === tip, 'Chain tip changed before signing');
 	record('signing');
 	await recheckWindow();
+	await checkCoinLock(core, terms.payerPoint);
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
 		'Chain tip changed before signing'
@@ -507,6 +520,7 @@ export async function fundLndRegtestChannel(
 	);
 	record('publishing');
 	await recheckWindow();
+	await checkCoinLock(core, terms.payerPoint);
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
 		'Chain tip changed before publication'

@@ -95,3 +95,11 @@ export function createLndClient(options: ILndClientOptions): BeignetClient {
 		log
 	});
 }
+
+export { observeLndOpening } from './direct-funding/lnd-opening';
+export type {
+	IOpeningTerms,
+	IOpeningEvidence,
+	IOpeningKeyIndices,
+	IOpeningObservation
+} from './direct-funding/lnd-opening';

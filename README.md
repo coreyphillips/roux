@@ -338,3 +338,7 @@ npm test -- --grep '\(docker\)' --invert
 ```
 
 The isolated tests exercise both provider engines and peer transports. The live suites use Beignet's regtest Docker nodes, open channels, broadcast transactions and mine blocks. Run them sequentially on a dedicated stack with `REQUIRE_SWAP_LIVE=1 npm run test:swap:live`. [Wire tests](tests/wire) · [Runnable examples](example/README.md) · [MIT license](LICENSE)
+
+### Check an incoming channel on regtest
+
+The [LND opening experiment](docs/lnd-opening.md) checks a provider commitment against the recipient’s own LND before the payer signs and again after activation. It requires WalletKit and only reads test node data.

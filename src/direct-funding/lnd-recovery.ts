@@ -329,6 +329,7 @@ export function recoveryState(
 		height <= 0 ||
 		!Number.isSafeInteger(status.confirmations) ||
 		status.confirmations < 0 ||
+		status.confirmations > height ||
 		(status.output === 'mempool' && status.confirmations !== 0) ||
 		(status.output === 'confirmed' && status.confirmations === 0) ||
 		!Number.isSafeInteger(expiryHeight) ||
@@ -343,18 +344,25 @@ export function recoveryState(
 		return row.initiator === false &&
 			row.remote_pubkey === terms.provider &&
 			row.capacity === String(terms.capacitySat) &&
-			status.output === 'confirmed'
+			status.output === 'confirmed' &&
+			status.confirmations >= requiredConfs
 			? 'open'
 			: 'unresolved';
 	}
 	if (waiting.length) {
 		const row = waiting[0];
+		// Core and LND can be at the same tip while LND still processes
+		// the funding notification. Do not infer progress from the tip alone.
+		const first = status.confirmations ? height - status.confirmations + 1 : 0;
 		if (
 			row.channel.remote_node_pub !== terms.provider ||
 			row.channel.initiator !== 'INITIATOR_REMOTE' ||
 			row.channel.capacity !== String(terms.capacitySat) ||
 			row.channel.local_balance !== String(terms.localBalanceSat) ||
 			row.funding_expiry_blocks !== expiryHeight - height ||
+			row.confirmation_height !== first ||
+			row.confirmations_until_active !== requiredConfs - status.confirmations ||
+			status.confirmations >= requiredConfs ||
 			height >= expiryHeight
 		)
 			return 'unresolved';

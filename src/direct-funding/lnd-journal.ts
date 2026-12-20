@@ -210,7 +210,11 @@ function validateCheckpoint(
 		saved.spends.length === 0;
 	const confirmed =
 		saved.state === 'open' &&
-		saved.confirmations > 0 &&
+		recovery &&
+		Number.isSafeInteger(recovery.requiredConfs) &&
+		recovery.requiredConfs > 0 &&
+		saved.confirmations >= recovery.requiredConfs &&
+		saved.confirmations <= saved.height &&
 		saved.spends.length === 0;
 	const spent =
 		(saved.state === 'conflicting-input' || saved.state === 'funding-spent') &&

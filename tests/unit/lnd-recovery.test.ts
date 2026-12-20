@@ -87,6 +87,91 @@ describe('Delayed stock LND funding', () => {
 			'waiting'
 		);
 	});
+	it('requires matching inclusion height and remaining depth before expiry', () => {
+		const row = {
+			...pending,
+			funding_expiry_blocks: 1,
+			confirmation_height: 2118,
+			confirmations_until_active: 1
+		};
+		const observe = (
+			entry: typeof row,
+			confirmations = 5
+		): ReturnType<typeof recoveryState> =>
+			recoveryState(
+				terms,
+				{ ...window, requiredConfs: 6 },
+				2122,
+				{ ...confirmed, confirmations },
+				{ pending_open_channels: [entry] },
+				none,
+				[]
+			);
+		assert.equal(observe(row), 'expiry-near');
+		assert.equal(observe({ ...row, confirmation_height: 2119 }), 'unresolved');
+		assert.equal(
+			observe({ ...row, confirmations_until_active: 2 }),
+			'unresolved'
+		);
+		assert.equal(
+			observe(
+				{ ...row, confirmation_height: 2117, confirmations_until_active: 0 },
+				6
+			),
+			'unresolved'
+		);
+	});
+	it('keeps a deadline cancellation unresolved even at greater depth', () => {
+		for (const requiredConfs of [1, 6]) {
+			const review = { ...window, requiredConfs };
+			for (const confirmations of [1, 5, 6, 120]) {
+				const height = window.expiryHeight + confirmations - 1;
+				const output = { ...confirmed, confirmations };
+				assert.equal(
+					recoveryState(terms, review, height, output, empty, none, [closed]),
+					'unresolved'
+				);
+				assert.equal(
+					recoveryState(
+						terms,
+						review,
+						height,
+						output,
+						empty,
+						{ channels: [active] },
+						[]
+					),
+					confirmations >= requiredConfs ? 'open' : 'unresolved'
+				);
+			}
+		}
+	});
+	it('distinguishes six confirmations at expiry from first inclusion after expiry', () => {
+		const review = { ...window, requiredConfs: 6 };
+		for (const [firstHeight, expected] of [
+			[2118, 'unresolved'],
+			[2123, 'unresolved'],
+			[2124, 'confirmed-after-cancellation']
+		] as const)
+			assert.equal(
+				recoveryState(terms, review, firstHeight + 5, confirmed, empty, none, [
+					closed
+				]),
+				expected
+			);
+		assert.equal(
+			recoveryState(
+				terms,
+				review,
+				2123,
+				{ output: 'unknown', confirmations: 0 },
+				empty,
+				none,
+				[closed]
+			),
+			'unresolved'
+		);
+	});
 	it('keeps an unconfirmed cancellation distinct from late inclusion', () => {
 		assert.equal(
 			recoveryState(terms, window, 2123, mempool, empty, none, [closed]),

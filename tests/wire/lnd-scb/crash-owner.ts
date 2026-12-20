@@ -21,7 +21,10 @@ type Job = {
 };
 
 async function run(job: Job): Promise<void> {
-	assert.equal(process.env.ROUX_LND_CRASH_REGTEST, '1');
+	assert(
+		process.env.ROUX_LND_CRASH_REGTEST === '1' ||
+			process.env.ROUX_LND_DELAY_REGTEST === '1'
+	);
 	const stop = (stage: string): void => {
 		if (job.stop === stage) process.kill(process.pid, 'SIGKILL');
 	};

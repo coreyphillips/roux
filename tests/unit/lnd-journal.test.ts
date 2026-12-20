@@ -298,6 +298,22 @@ describe('LND funding journal', function () {
 			/retain/
 		);
 	});
+	it('requires the negotiated funding depth to pin an open channel', () => {
+		const next = reserveFunding(wallet, initial);
+		next('signing');
+		next('signed', 'bytes');
+		const open = { ...checkpoint, state: 'open' as const, confirmations: 6 };
+		for (const confirmations of [1, 5, 2124])
+			assert.throws(
+				() => retainCheckpoint(wallet, { ...open, confirmations }),
+				/Invalid/
+			);
+		retainCheckpoint(wallet, open);
+		assert.deepEqual(
+			loadLndRegtestCheckpoint(new FileStorage(file), requestId),
+			open
+		);
+	});
 	it('pins only the first eligible observation and rejects damaged or mismatched history', () => {
 		const next = reserveFunding(wallet, initial);
 		assert.throws(() => retainCheckpoint(wallet, checkpoint), /Invalid/);

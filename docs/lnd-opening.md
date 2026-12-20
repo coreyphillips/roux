@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 35 regtest cases
+## Reproduce the 42 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
 
@@ -20,9 +20,10 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-delaye
 ROUX_LND_CONFLICT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-conflict-regtest.test.ts
 ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-regtest.test.ts
 ROUX_LND_PROVIDER_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-provider-regtest.test.ts
+ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-deadline-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover nine cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The last suite covers ten provider interruptions. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover nine cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The last suite covers seven deadline cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -151,9 +152,9 @@ The test uses a local handoff. An authenticated service, safe release of unused 
 
 | State | Meaning |
 | --- | --- |
-| `waiting` | LND still has the pending channel and the countdown matches the ledger. |
+| `waiting` | The pending countdown, inclusion height and remaining depth match Core and the ledger. |
 | `expiry-near` | The pending channel is inside the monitoring margin. |
-| `open` | LND lists the channel and the funding output is confirmed. The peer can still be offline. |
+| `open` | LND lists the channel and the funding output has at least the negotiated depth. The peer can still be offline. |
 | `canceled-unconfirmed` | LND has canceled the opening and Core still sees the unconfirmed output. |
 | `confirmed-after-cancellation` | A local cancellation checkpoint from the expiry block is still on the active chain. LND reports the matching `FUNDING_CANCELED` record with zero channel ID, expected peer, capacity and balance. Neither the open nor pending list contains this point. First inclusion was strictly after the saved deadline and depth is at least six blocks or the negotiated depth, whichever is larger. |
 | `conflicting-input` | A different transaction spends the exact payer or provider input. |
@@ -162,6 +163,23 @@ The test uses a local handoff. An authenticated service, safe release of unused 
 | `unresolved` | Evidence is missing, inconsistent or outside the search window. This includes late confirmation without an observed cancellation and insufficient depth. |
 
 **No status authorizes a signature, retry, unlock or close.** An opening can be canceled while the original transaction remains valid.
+
+## When the wallet signed but Core sees no transaction
+
+The [deadline tests](../tests/wire/lnd-deadline-regtest.test.ts) use a real signed transaction and a disposable miner. The provider is offline. The owner process stops after persisting the signed bytes or immediately before submission. The test harness retains a separate copy of the original signer response. No wallet recovery call sends it.
+
+- While the copy is held, both inputs remain unspent and the mempool stays empty. A fresh process sees the original reservation and backup. An absent output gives `unknown` in the funding lookup and `unresolved` in the recovery lookup, even if LND canceled the opening.
+- The miner receives that copy once. The test compares the confirmed bytes with the owner's saved transaction. It checks the original request, fresh requests for the same coin and the exact contents of the ledger at every observation.
+- In the control case Core receives the transaction immediately. The miner delays inclusion. With one block left the original owner record says `submitted` and the pending channel reports `expiry-near`.
+- The tests read the channel again after restarting LND at the same tip and at six confirmations. The test signer rejects a caller-supplied cancellation record without a matching saved observation.
+
+### Which block matters?
+
+In this fixture, height 107 plus LND's 2,016-block window gives block 2,123. If the agreed depth is six, a first confirmation at 2,118 reaches six at 2,123. A first confirmation at 2,123 reaches six at 2,128. The test covers both cases. Roux checks that Core's depth agrees with LND's pending confirmation height and remaining count. A mismatch or an open row below the agreed depth stays unresolved.
+
+With one confirmation required, we observed an open channel at 2,122 and a canceled opening with a confirmed Bitcoin output at 2,123 in separate runs. The cancellation persisted across restart. With six required, the sixth confirmation at expiry left the channel open in our run. First inclusion at expiry left it canceled even at six confirmations. LND [handles the timeout and confirmation separately](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3018-L3056). Check the actual channel point and keep both records. Do not rely on the same winner in another run.
+
+**An exact-deadline confirmation cannot establish confirmation after cancellation.** For the late recovery test below, a cancellation checkpoint requires the unconfirmed output to be visible at expiry. In the withheld case, the test observes cancellation before submitting anything. When funding later confirms at 2,124, the missing checkpoint keeps the result unresolved. The tests refuse a historical close even at six confirmations. No status authorizes another signing attempt.
 
 ## Check the earlier observation after a fork
 
@@ -185,4 +203,4 @@ Only the test harness has access to WalletKit signing. In the separate run with 
 
 ## Remaining limits
 
-Regtest only. The experiment relies on trusted local nodes, an intact LND database and one shared ledger. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, delayed publication, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.
+Regtest only. The experiment relies on trusted local nodes, an intact LND database and one shared ledger. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, publication by independent relays, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.

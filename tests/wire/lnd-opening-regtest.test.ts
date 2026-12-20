@@ -46,10 +46,14 @@ function terms({ recipient, provider, point }: IObservation): IOpeningTerms {
 
 describe('Self-funding to stock LND from the owner’s Core wallet', function () {
 	this.timeout(150_000);
-	for (const recoverOffline of [false, true]) {
+	for (const mode of ['default', 'six', 'offline'] as const) {
+		const recoverOffline = mode === 'offline';
+		const requireSix = mode === 'six';
 		const scenario = recoverOffline
 			? 'restarts LND without its peer, loses the broadcast reply and sweeps the force close'
-			: 'checks both contributions, signs once and pays over the confirmed channel';
+			: requireSix
+			? 'stays pending at one confirmation and pays at the requested six'
+			: 'checks both contributions, signs once and pays over the channel at one confirmation';
 		it(scenario, async function () {
 			if (process.env.ROUX_LND_OPENING_REGTEST !== '1') return this.skip();
 			const {
@@ -78,7 +82,7 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				if (event.phase === 'active') {
 					const status = await reconcile();
 					assert.equal(status.output, 'confirmed');
-					assert.equal(status.confirmations, 6);
+					assert.equal(status.confirmations, requireSix ? 6 : 1);
 				}
 				phases.push(event.phase);
 			};
@@ -206,6 +210,7 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				let checkedClose = false;
 				await runExternalFundingRegtest(observe, {
 					recoverOffline,
+					requireSix,
 					selfFund,
 					onFundingSpent: async (closeId: string): Promise<void> => {
 						const status = await recovery();

@@ -1,6 +1,6 @@
 /** Disposable regtest only. No public signing API. An opening commitment
- * can be revoked once a channel operates. Require an observed cancellation
- * while unconfirmed, its block on the same chain, and a later first inclusion. */
+ * can be revoked once a channel operates. Require either a retained
+ * cancellation before inclusion or intact local history of non-use. */
 import assert from 'node:assert/strict';
 import {
 	address,
@@ -14,15 +14,14 @@ import { verify } from '@bitcoinerlab/secp256k1';
 import {
 	getLndRegtestRecoveryStatus,
 	ILndRegtestFunding,
-	ISelfFundingTerms
+	ILndBackupFields
 } from '../../../src/lnd';
 import { openingEndpoint } from '../../../src/direct-funding/lnd-opening';
-import {
-	checkRecoveryBackup,
-	IRecoveryRecord
-} from '../../../src/direct-funding/lnd-recovery';
+import { checkRecoveryBackup } from '../../../src/direct-funding/lnd-recovery';
 import { FileStorage } from '../../../src/storage';
 import { readBackup } from './reader';
+import { inspectArchive } from './archived-opening';
+import { loadAttempt } from '../../../src/direct-funding/lnd-journal';
 
 type Status = Awaited<ReturnType<typeof getLndRegtestRecoveryStatus>>;
 interface ITestWallet {
@@ -114,14 +113,41 @@ export async function recoverTestOpening(
 		);
 	};
 
-	await verifyLate();
-	const raw = storage.loadWalletData('lnd-self-funding:request:' + requestId);
-	assert(raw);
-	const saved = JSON.parse(raw) as {
-		recovery: IRecoveryRecord;
-		terms: ISelfFundingTerms;
-		hex: string;
+	return signExit(wallet, storage, session, verifyLate);
+}
+
+type Exit = ReturnType<typeof recoverTestOpening>;
+
+// Called synchronously with a read-only file descriptor while the receiver
+// is stopped. Only this closure can pair its archive with the later signer.
+export function archivedExit(
+	fd: number,
+	storage: FileStorage,
+	connections: Pick<ILndRegtestFunding, 'lnd' | 'core'>
+): (wallet: ITestWallet) => Exit {
+	const { session, verify: verifyHistory } = inspectArchive(
+		fd,
+		storage,
+		connections
+	);
+	// Consume this review before the first await, including on failure.
+	let used = false;
+	return async (wallet): Exit => {
+		assert(!used, 'Archive review already used');
+		used = true;
+		return signExit(wallet, storage, session, verifyHistory);
 	};
+}
+
+async function signExit(
+	wallet: ITestWallet,
+	storage: FileStorage,
+	{ lnd, terms }: Pick<ILndRegtestFunding, 'lnd' | 'terms'>,
+	verifyLate: (fields?: ILndBackupFields) => Promise<void>
+): Exit {
+	await verifyLate();
+	const saved = loadAttempt(storage, terms.requestId);
+	assert(saved.hex && saved.recovery);
 	assert.deepEqual(saved.terms, terms);
 	const funding = Transaction.fromHex(saved.hex);
 	const {
@@ -156,6 +182,7 @@ export async function recoverTestOpening(
 	sweep.addOutput(destination, terms.localBalanceSat - 500);
 
 	// Prepare and verify the sweep before completing the commitment.
+	await verifyLate(fields);
 	const delayedSig = await signInput(
 		wallet,
 		sweep,
@@ -170,7 +197,7 @@ export async function recoverTestOpening(
 		}
 	);
 	sweep.setWitness(0, [delayedSig, Buffer.alloc(0), delayedScript]);
-	await verifyLate();
+	await verifyLate(fields);
 	const localSig = await signInput(
 		wallet,
 		close,
@@ -188,7 +215,7 @@ export async function recoverTestOpening(
 			? [localSig, peerSignature]
 			: [peerSignature, localSig];
 	close.setWitness(0, [Buffer.alloc(0), ...ordered, channel.witnessScript]);
-	await verifyLate();
+	await verifyLate(fields);
 	return {
 		closeHex: close.toHex(),
 		sweepHex: sweep.toHex(),

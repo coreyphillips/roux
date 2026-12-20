@@ -4,9 +4,9 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 42 regtest cases
+## Reproduce the 48 regtest cases
 
-Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
+Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. Only the history suite needs the second reader. The unit tests need no Go toolchain.
 
 ```sh
 npm ci
@@ -14,6 +14,9 @@ npm run link:beignet
 tools_dir="$(mktemp -d)"
 reader="$PWD/tests/wire/lnd-scb/main.go"
 (cd "$LND_SOURCE" && go build -mod=readonly -o "$tools_dir/read-regtest-scb" "$reader")
+history="$PWD/tests/wire/lnd-scb/history"
+(cd "$LND_SOURCE" && go test -mod=readonly "$history/main.go" "$history/main_test.go")
+(cd "$LND_SOURCE" && go build -mod=readonly -o "$tools_dir/read-regtest-history" "$history/main.go")
 export PATH="$tools_dir:$PATH"
 ROUX_LND_OPENING_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-opening-regtest.test.ts
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-delayed-regtest.test.ts
@@ -21,19 +24,23 @@ ROUX_LND_CONFLICT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-con
 ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-regtest.test.ts
 ROUX_LND_PROVIDER_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-provider-regtest.test.ts
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-deadline-regtest.test.ts
+ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-history-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover nine cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The last suite covers seven deadline cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The last suite covers five archive cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
-| Provider stays online | After six confirmations the channel is active and LND pays a 1,000 sat invoice. |
+| Provider stays online | LND pays a 1,000 sat invoice with exactly one confirmation. |
+| Receiver requests six confirmations | The channel is pending with five left after the first block. LND pays after the sixth. |
 | Provider stops after signing its input | LND restarts with the opening pending. Roux checks the saved opening, signs and broadcasts. Core accepts the transaction but the test drops the reply. A fresh ledger reader finds the matching output without signing again. LND force-closes the confirmed channel, waits for maturity and sweeps to its own wallet. |
 | Funding waits 2,009 blocks | The provider stays offline. The miner includes the transaction with seven blocks left on LND's clock. Six confirmations arrive in time for LND to close and sweep normally. |
 | Funding waits 2,016 blocks | LND cancels while the funding transaction is in the mempool. After restart and six late confirmations, LND reports `channel not found` on force-close. The isolated recovery test uses the saved opening to return 99,500 sats to LND after a fixed 500 sat sweep fee. |
 | Cancellation block replaced | The same funding transaction confirms at the same height on a different branch. The old checkpoint reports `reorged` and the test refuses both recovery signatures. |
 | Payer input spent elsewhere | The monitor identifies the conflicting transaction in a block and then in the mempool after disconnection. The original funding transaction can still confirm. |
 | Provider input spent elsewhere | The same checks identify the provider's input. The payer's coin remains unspent on the conflicting branch. Roux refuses a second payment in both cases. |
+
+The [receiving node sets the depth](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/server.go#L1602-L1622). LND v0.21.0-beta normally [scales the count from one to six](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/lnwallet/confscale.go#L21-L58) using capacity plus the pushed amount. The 150,000 sat fixture with a 100,000 sat push negotiated one. A separate run set the receiver's `--bitcoin.defaultchanconfs=6`. Wait for the required depth, an active link and a usable route. A funding confirmation alone cannot guarantee a payment.
 
 The two native force-close cases each recovered 99,816 sats after a 184 sat sweep fee in the test environment. Future fees can differ. The close and sweep are additional recovery transactions. Only the opening takes one Bitcoin transaction.
 
@@ -179,7 +186,7 @@ In this fixture, height 107 plus LND's 2,016-block window gives block 2,123. If 
 
 With one confirmation required, we observed an open channel at 2,122 and a canceled opening with a confirmed Bitcoin output at 2,123 in separate runs. The cancellation persisted across restart. With six required, the sixth confirmation at expiry left the channel open in our run. First inclusion at expiry left it canceled even at six confirmations. LND [handles the timeout and confirmation separately](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3018-L3056). Check the actual channel point and keep both records. Do not rely on the same winner in another run.
 
-**An exact-deadline confirmation cannot establish confirmation after cancellation.** For the late recovery test below, a cancellation checkpoint requires the unconfirmed output to be visible at expiry. In the withheld case, the test observes cancellation before submitting anything. When funding later confirms at 2,124, the missing checkpoint keeps the result unresolved. The tests refuse a historical close even at six confirmations. No status authorizes another signing attempt.
+**An exact-deadline confirmation cannot establish confirmation after cancellation.** For the late recovery test below, a cancellation checkpoint requires the unconfirmed output to be visible at expiry. In the withheld case, the test observes cancellation before submitting anything. When funding later confirms at 2,124, the missing checkpoint keeps the result unresolved. The checkpoint path refuses a historical close even at six confirmations. No status authorizes another signing attempt.
 
 ## Check the earlier observation after a fork
 
@@ -200,6 +207,25 @@ The reorg case disconnects the cancellation block plus six descendants and mines
 Only the test harness has access to WalletKit signing. In the separate run with intact history, it checks the saved commitment again, prepares the sweep first and asks stock LND to sign the two PSBTs. No private keys leave LND. Core rejects a premature sweep. After the 144-block relative delay the harness confirms the exact payout in LND. The provider has been offline since before the payer signed.
 
 **Never broadcast a historical commitment for a channel that could have activated or updated.** An old commitment may be [revoked](https://github.com/lightning/bolts/blob/master/03-transactions.md#to_local-output), allowing the peer to take the delayed output. This fixture controls the entire history of a never-active channel. A backup and a status snapshot alone cannot establish that history.
+
+## When the owner missed cancellation
+
+The [history suite](../tests/wire/lnd-history-regtest.test.ts) exercises a separate, test-only exit. The owner process dies after recording the payer signature. The provider is already offline. The signed transaction reaches the isolated miner while the owner is absent. The owner returns only after six confirmations. The public monitor still reports `unresolved` for a confirmed, canceled opening with no retained checkpoint. This test never creates a replacement checkpoint or uses this path if one already exists.
+
+1. Stop the original disposable LND cleanly. Its [local reader](../tests/wire/lnd-scb/history/main.go) takes a read-only descriptor on stdin and opens a private copy of the regtest bbolt database with migrations disabled. The helper never signs. LND [archives the state and close summary](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/channeldb/channel.go#L4145-L4204) as part of closing.
+2. Require a matching incoming anchor channel with a positive confirmation requirement, a local funding cancellation and no current channel. LND [clears the pending flag on opening](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/channeldb/channel.go#L1720-L1747). The archive must still be pending with no short channel ID, next revocation point, sent or received value, updates or HTLCs. Both commitments must be at height zero.
+3. Restart the receiver. Match its identity, cancellation, keys, balances, original commitment bytes and peer signature to the saved terms and verified backup. Core must see the exact signed transaction in its first block at or after expiry and the original output unspent. Require an unpruned isolated miner with just the active tip in [getchaintips](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/getchaintips/). Recheck the ledger, tip, transaction and channel before both signatures and before returning the signed pair.
+4. For an eligible opening the harness verifies the delayed sweep before completing the close. The same checks on the payout, early sweep rejection and 144-block delay apply. The six-confirmation recovery threshold is a test precaution independent of the channel opening policy.
+
+| Case | Required outcome |
+| --- | --- |
+| First inclusion one block late | Recover 99,500 sats to LND with no provider or checkpoint. |
+| First of six confirmations at expiry | Match the recorded inclusion if present and recover 99,500 sats after cancellation. |
+| First of one at expiry | Follow the observed result. Use a native close if LND opened, otherwise require all archive checks. |
+| First inclusion one block early | Reject the archive path. The open channel can use the native close. |
+| Disconnected cancellation block | Reject both recovery signatures even after seven confirmations on the replacement branch. |
+
+**This depends on an intact original database and a controlled history.** A single visible chain tip cannot rule out an unknown branch, a restored database or a second copy of the node. A database copy can contain sensitive channel material. Never use a real node, upload a snapshot or rely on a provider's archive. The readers are local test dependencies. There is no public signing or recovery endpoint.
 
 ## Remaining limits
 

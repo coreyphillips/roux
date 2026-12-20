@@ -29,7 +29,10 @@ interface IArchive {
 
 type Session = Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'>;
 
-async function checkCancellation({ lnd, terms }: Session): Promise<void> {
+export async function checkCancellation({
+	lnd,
+	terms
+}: Session): Promise<void> {
 	const ep = openingEndpoint(lnd);
 	const read = <T>(path: string): Promise<T> =>
 		requestJson(ep, 'GET', '/v1/channels' + path);

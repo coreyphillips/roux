@@ -1,0 +1,239 @@
+/** Reconcile publication by exact witness bytes on the isolated txindex miner.
+ * An empty mempool or a missing coin is never permission to publish again. */
+import assert from 'node:assert/strict';
+import { address, networks, Transaction } from 'bitcoinjs-lib';
+import type { ILndRegtestFunding } from '../../../src/lnd';
+import { openingEndpoint } from '../../../src/direct-funding/lnd-opening';
+import { localInfo } from '../../../src/direct-funding/lnd-recovery';
+import { checkCancellation } from './archived-opening';
+import { ExitJournal, IBlock, Stage } from './exit-journal';
+
+type Session = Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'>;
+type Publish = (hex: string) => Promise<string>;
+interface ICoin {
+	bestblock: string;
+	confirmations: number;
+	value: number;
+	scriptPubKey: { hex: string };
+}
+interface ISeen {
+	hex: string;
+	blockhash?: string;
+	confirmations?: number;
+}
+
+export type Observed =
+	| 'close-mempool'
+	| 'immature'
+	| 'sweep-mempool'
+	| 'recovered';
+
+export async function checkTip(
+	session: Session,
+	anchor?: IBlock
+): Promise<IBlock> {
+	const { core, lnd, terms } = session;
+	const info = await core.rpc<{
+		chain: string;
+		pruned: boolean;
+		initialblockdownload: boolean;
+		bestblockhash: string;
+		blocks: number;
+	}>('getblockchaininfo');
+	assert(
+		info.chain === 'regtest' &&
+			info.pruned === false &&
+			info.initialblockdownload === false
+	);
+	const tip = { hash: info.bestblockhash, height: info.blocks };
+	if (anchor)
+		assert(
+			anchor.height <= tip.height &&
+				(await core.rpc('getblockhash', [anchor.height])) === anchor.hash,
+			'Displaced recovery decision'
+		);
+	const tips =
+		await core.rpc<{ status: string; hash: string }[]>('getchaintips');
+	assert(
+		tips.length === 1 &&
+			tips[0].status === 'active' &&
+			tips[0].hash === tip.hash,
+		'Competing chain history'
+	);
+	assert.equal(
+		await localInfo(openingEndpoint(lnd), terms, tip.hash),
+		tip.height
+	);
+	await checkCancellation(session);
+	return tip;
+}
+
+export async function reconcileExit(
+	journal: ExitJournal,
+	session: Session,
+	fundingHex: string,
+	publish: Publish,
+	stop: (step: string) => void,
+	unchanged: () => void
+): Promise<Observed> {
+	const { core } = session;
+	const record = journal.record;
+	assert(record?.pair);
+	const { pair, stage, anchor } = record;
+	const tip = await checkTip(session, anchor);
+	const funding = Transaction.fromHex(fundingHex);
+	const close = Transaction.fromHex(pair.closeHex);
+	const sweep = Transaction.fromHex(pair.sweepHex);
+	const payout = sweep.ins[0].index;
+	assert(
+		close.ins.length === 1 &&
+			close.ins[0].index === 0 &&
+			close.ins[0].hash.equals(funding.getHash())
+	);
+	assert(
+		sweep.ins.length === 1 &&
+			sweep.ins[0].hash.equals(close.getHash()) &&
+			sweep.ins[0].sequence === 144
+	);
+	assert(
+		close.outs[payout].value === 100000 &&
+			sweep.outs.length === 1 &&
+			sweep.outs[0].value === 99500
+	);
+	assert(
+		sweep.outs[0].script.equals(
+			address.toOutputScript(record.destination, networks.regtest)
+		)
+	);
+
+	const fresh = async (): Promise<void> => {
+		assert.equal(
+			await core.rpc('getbestblockhash'),
+			tip.hash,
+			'Changed recovery tip'
+		);
+		unchanged();
+		journal.check();
+	};
+	const coin = async (tx: Transaction, n: number): Promise<ICoin | null> => {
+		const item = await core.rpc<ICoin | null>('gettxout', [
+			tx.getId(),
+			n,
+			true
+		]);
+		if (item !== null)
+			assert(
+				item.bestblock === tip.hash &&
+					item.scriptPubKey.hex === tx.outs[n].script.toString('hex') &&
+					item.value === tx.outs[n].value / 1e8,
+				'Mismatched recovery output'
+			);
+		return item;
+	};
+	const seen = async (
+		tx: Transaction,
+		pin?: IBlock
+	): Promise<IBlock | undefined> => {
+		const row = await core.rpc<ISeen>('getrawtransaction', [tx.getId(), 1]);
+		assert(row && row.hex === tx.toHex(), 'Different recovery transaction');
+		if (!row.blockhash) {
+			assert(
+				!pin &&
+					!row.confirmations &&
+					(await core.rpc<string[]>('getrawmempool')).includes(tx.getId()),
+				'Missing recovery transaction'
+			);
+			return;
+		}
+		const depth = row.confirmations;
+		assert(depth && Number.isSafeInteger(depth) && depth > 0);
+		const block = { height: tip.height - depth + 1, hash: row.blockhash };
+		assert.equal(
+			await core.rpc('getblockhash', [block.height]),
+			block.hash,
+			'Stale recovery transaction'
+		);
+		if (pin) assert.deepEqual(block, pin, 'Displaced transaction');
+		return block;
+	};
+	const advance = async (
+		next: Stage,
+		fields: Parameters<ExitJournal['advance']>[1] = {}
+	): Promise<void> => {
+		await fresh();
+		journal.advance(next, fields);
+		stop(next);
+	};
+	const allowed = async (tx: Transaction, expected: boolean): Promise<void> => {
+		const [result] = await core.rpc<
+			Array<{ allowed: boolean; txid: string; 'reject-reason': string }>
+		>('testmempoolaccept', [[tx.toHex()]]);
+		assert.equal(result.txid, tx.getId());
+		assert.equal(result.allowed, expected);
+		if (!expected) assert.match(result['reject-reason'], /non-BIP68-final/i);
+	};
+	const send = async (
+		tx: Transaction,
+		kind: 'close' | 'sweep'
+	): Promise<void> => {
+		await allowed(tx, true);
+		await advance(kind === 'close' ? 'publishing-close' : 'publishing-sweep');
+		await fresh();
+		assert.equal(await publish(tx.toHex()), tx.getId());
+		stop('sent-' + kind);
+		await seen(tx);
+		await fresh();
+	};
+	const first = await seen(funding);
+	assert(first && anchor.height - first.height + 1 >= 6);
+	const opening = await coin(funding, 0);
+	if (stage === 'ready') {
+		assert(opening && opening.confirmations >= 6, 'Funding already spent');
+		await send(close, 'close');
+		return 'close-mempool';
+	}
+	assert(opening === null, 'Unknown close publication');
+	const included = await seen(close, record.inclusion);
+	const delayed = await coin(close, payout);
+	if (!included) {
+		assert(stage === 'publishing-close' && delayed?.confirmations === 0);
+		await fresh();
+		return 'close-mempool';
+	}
+	assert(included.height > anchor.height);
+	const depth = tip.height - included.height + 1;
+	if (stage === 'publishing-close' || stage === 'waiting') {
+		assert(
+			delayed && delayed.confirmations === depth,
+			'Delayed output already spent'
+		);
+		if (stage === 'publishing-close')
+			await advance('waiting', { inclusion: included });
+		if (depth < pair.delay) {
+			await allowed(sweep, false);
+			await fresh();
+			stop('immature');
+			return 'immature';
+		}
+		stop('mature');
+		await send(sweep, 'sweep');
+		return 'sweep-mempool';
+	}
+	assert(stage === 'publishing-sweep' || stage === 'complete');
+	assert(delayed === null && depth >= pair.delay, 'Unknown sweep publication');
+	const paid = await seen(sweep, record.payout);
+	const output = await coin(sweep, 0);
+	assert(output, 'Missing sweep payout');
+	if (!paid) {
+		assert(stage === 'publishing-sweep' && output.confirmations === 0);
+		await fresh();
+		return 'sweep-mempool';
+	}
+	assert(
+		paid.height >= included.height + pair.delay &&
+			output.confirmations === tip.height - paid.height + 1
+	);
+	if (stage === 'publishing-sweep') await advance('complete', { payout: paid });
+	await fresh();
+	return 'recovered';
+}

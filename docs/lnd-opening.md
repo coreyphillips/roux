@@ -4,9 +4,9 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 48 regtest cases
+## Reproduce the 54 regtest cases
 
-Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. Only the history suite needs the second reader. The unit tests need no Go toolchain.
+Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
 ```sh
 npm ci
@@ -25,9 +25,10 @@ ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-
 ROUX_LND_PROVIDER_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-provider-regtest.test.ts
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-deadline-regtest.test.ts
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-history-regtest.test.ts
+ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The last suite covers five archive cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six interrupted recovery cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -226,6 +227,38 @@ The [history suite](../tests/wire/lnd-history-regtest.test.ts) exercises a separ
 | Disconnected cancellation block | Reject both recovery signatures even after seven confirmations on the replacement branch. |
 
 **This depends on an intact original database and a controlled history.** A single visible chain tip cannot rule out an unknown branch, a restored database or a second copy of the node. A database copy can contain sensitive channel material. Never use a real node, upload a snapshot or rely on a provider's archive. The readers are local test dependencies. There is no public signing or recovery endpoint.
+
+## Restart the owner during recovery
+
+[Six opt-in cases](../tests/wire/lnd-exit-regtest.test.ts) terminate the recovery owner with `SIGKILL`. Bitcoin Core, stock LND and the local test fixture continue running. Each case uses an isolated chain and the full LND funding timeout. The checkpoint and archive paths retain their earlier eligibility checks. Signing and recovery publication remain outside the SDK.
+
+### What the restart can trust
+
+The first review binds the original request, funding outpoint, saved funding evidence, checkpoint if present, chain tip and wallet destination. The [journal](../tests/wire/lnd-scb/exit-journal.ts) writes a request record and an outpoint digest atomically with conditional updates and readback. A separate local wallet file records the decision and reserves each irreversible action before the RPC. The two files do not form a single atomic transaction. A missing or inconsistent reservation stops the owner. The digests check consistency and do not authenticate untrusted files.
+
+Every [new process](../tests/wire/lnd-scb/exit-owner.ts) finds the original request and destination locally. The owner verifies that the reviewed block is still on the active chain. While signing, it reconstructs the original PSBTs from the verified backup, checks exact packet equality and verifies each retained signature before using it. The delayed sweep is prepared before completing the close. Both signed transactions must be saved before publication.
+
+| Last durable evidence | Restart behavior |
+| --- | --- |
+| Reviewed decision | Recheck the original approval and funding eligibility before a first signature. |
+| Signing started, reply missing | Stop. WalletKit may have returned a signature. Never request another automatically. |
+| One or both replies saved | Verify the saved replies. Only request a signature that was never started. |
+| Signed pair saved | Rebuild the same pair, verify the unspent output and check Core policy before publishing. |
+| Publication started | Look for the exact transaction including witness bytes. If absent or different, stop. A lost receipt never authorizes resubmission. |
+| Close confirmed | Pin the inclusion block. Check the original delayed output, its amount, script, unspent status and actual depth on each restart. |
+| Sweep confirmed | Check the exact payout and its block again. A fork or a missing payout stops further action. |
+
+### What the miner checks
+
+The [chain review](../tests/wire/lnd-scb/exit-chain.ts) uses a non-pruned regtest node with transaction indexing. It matches the full transaction in [Core](https://bitcoincore.org/en/doc/30.0.0/rpc/rawtransactions/getrawtransaction/) and checks its output separately. A spent funding output must lead to the exact saved close. A spent delayed output must lead to the exact saved sweep after its recorded publication attempt. An unknown spender blocks recovery.
+
+For this 144-block [relative lock](https://bips.dev/68/), Core rejects the sweep at 143 close confirmations. At 144 confirmations, [testmempoolaccept](https://bitcoincore.org/en/doc/30.0.0/rpc/rawtransactions/testmempoolaccept/) allows it into the mempool for the next block. If the close confirms at H, the earliest payout block is H + 144. The owner uses chain height, never a timer or the time of restart.
+
+- The two successful paths each interrupt ten times. WalletKit signs once per transaction and the owner publishes each exactly once. The 100,000 sat delayed output returns 99,500 sats after the 500 sat test fee.
+- Two cases lose a signature before committing it. Two more stop after saving publication intent and before sending. Each refuses an uncertain retry. The close or payout may remain unavailable in these cases.
+- After replacing the sweep block or the close branch, the isolated miner can include the exact original bytes again. The owner refuses the displaced history even at greater depth.
+
+Protect the owner journal, wallet reservations, signed packets and node history as wallet data. These checks assume trusted local processes and at least one intact record of prior actions. Restoring both files to a consistent earlier version can erase that evidence. No production recovery, automatic retry or reorganization policy is implied.
 
 ## Remaining limits
 

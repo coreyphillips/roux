@@ -298,6 +298,9 @@ export type FundingRecoveryState =
 	| 'open'
 	| 'canceled-unconfirmed'
 	| 'confirmed-after-cancellation'
+	| 'conflicting-input'
+	| 'funding-spent'
+	| 'reorged'
 	| 'unresolved';
 
 /** A cancellation alone cannot prove the Bitcoin transaction failed.

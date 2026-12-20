@@ -100,8 +100,10 @@ export async function recoverTestOpening(
 			core,
 			lnd,
 			storage,
-			requestId
+			requestId,
+			canceled
 		);
+		assert.notEqual(current.state, 'reorged', 'Changed cancellation block');
 		assert.equal(current.state, 'confirmed-after-cancellation');
 		assert.equal(current.expiryHeight, canceled.expiryHeight);
 		assert(current.height - current.confirmations + 1 > canceled.height);

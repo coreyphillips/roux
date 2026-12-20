@@ -7,26 +7,23 @@ import { FileStorage } from '../../src/storage';
 import {
 	fundLndRegtestChannel,
 	getLndRegtestRecoveryStatus,
-	ILndRegtestFunding,
-	IOpeningTerms
+	ILndRegtestRecoveryStatus,
+	ILndRegtestFunding
 } from '../../src/lnd';
 import { openingEndpoint } from '../../src/direct-funding/lnd-opening';
 import { pendingWindow } from '../../src/direct-funding/lnd-recovery';
-import { readBackup } from './lnd-scb/reader';
+import { openingOptions, Session } from './lnd-scb/session';
 import { recoverTestOpening } from './lnd-scb/late-close';
-
-type Session = Pick<
-	ILndRegtestFunding,
-	'lnd' | 'core' | 'providerSignedHex' | 'receiverCommitmentPoint' | 'evidence'
-> &
-	Pick<IOpeningTerms, 'point' | 'provider' | 'recipient'> & {
-		payerPoint: string;
-	};
 
 describe('Delayed LND funding on the stock 2016-block clock', function () {
 	this.timeout(600000);
-	for (const delay of ['after-expiry', 'before-expiry'] as const) {
-		it('recovers ' + delay, async function () {
+	for (const scenario of ['after-expiry', 'before-expiry', 'reorg'] as const) {
+		const reorgCancellation = scenario === 'reorg';
+		const delay = reorgCancellation ? 'after-expiry' : scenario;
+		const name = reorgCancellation
+			? 'blocks recovery after a cancellation reorg'
+			: 'recovers ' + delay;
+		it(name, async function () {
 			if (process.env.ROUX_LND_DELAY_REGTEST !== '1') return this.skip();
 			const {
 				runExternalFundingRegtest
@@ -37,55 +34,55 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 			const requestId = randomBytes(32).toString('hex');
 			let session: Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'>;
 			const marker = 'test:funding-cancellation:' + requestId;
-			const read = (): ReturnType<typeof getLndRegtestRecoveryStatus> =>
+			const read = (
+				checkpoint?: ILndRegtestRecoveryStatus
+			): ReturnType<typeof getLndRegtestRecoveryStatus> =>
 				getLndRegtestRecoveryStatus(
 					session.core,
 					session.lnd,
 					ledger(),
-					requestId
+					requestId,
+					checkpoint
 				);
 			const phases: string[] = [];
 			const selfFund = async (event: Session): Promise<string> => {
-				const {
-					recipient,
-					provider,
-					point,
-					payerPoint,
-					core,
-					lnd,
-					receiverCommitmentPoint,
-					providerSignedHex,
-					evidence
-				} = event;
-				const terms = {
-					recipient,
-					provider,
-					point,
-					payerPoint,
-					requestId,
-					capacitySat: 150000,
-					localBalanceSat: 100000,
-					maxReserveSat: 1500,
-					maxMinerFeeSat: 1000,
-					expiresAtMs: Date.now() + 60000
-				};
-				session = { core, lnd, terms };
-				const id = await fundLndRegtestChannel(
-					{
-						...session,
-						receiverCommitmentPoint,
-						providerSignedHex,
-						evidence,
-						readBackup,
-						keys: { start: { funding: 0, payment: 0 }, count: 4 }
-					},
-					ledger()
-				);
+				const options = openingOptions(event, requestId);
+				session = options;
+				const id = await fundLndRegtestChannel(options, ledger());
 				assert.equal((await read()).state, 'waiting');
 				return id;
 			};
+			const cancellation = (): ILndRegtestRecoveryStatus => {
+				const saved = ledger().loadWalletData(marker);
+				assert(saved);
+				const canceled = JSON.parse(saved);
+				assert.equal(canceled.txid + ':0', session.terms.point);
+				return canceled;
+			};
+			const expectBlocked = async (
+				checkpoint: ILndRegtestRecoveryStatus
+			): Promise<void> => {
+				let signed = false;
+				await assert.rejects(
+					recoverTestOpening(
+						{
+							destination: '',
+							signPsbt: async (): Promise<string> => {
+								signed = true;
+								throw new Error('Unexpected signing call');
+							}
+						},
+						ledger(),
+						session,
+						checkpoint
+					),
+					/cancellation block/
+				);
+				assert.equal(signed, false);
+			};
 			const onDelay = async (stage: string): Promise<void> => {
-				const status = await read();
+				const late = stage === 'confirmed' || stage === 'reorged';
+				const status = await read(late ? cancellation() : undefined);
 				phases.push(status.state);
 				if (stage === 'warning') {
 					assert.equal(status.state, 'expiry-near');
@@ -100,39 +97,21 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 					);
 				} else if (stage === 'canceled') {
 					assert.equal(status.state, 'canceled-unconfirmed');
-					ledger().saveWalletData(
-						marker,
-						JSON.stringify({ ...status, point: session.terms.point })
-					);
+					ledger().saveWalletData(marker, JSON.stringify(status));
+				} else if (stage === 'reorged') {
+					assert.equal(status.state, 'reorged');
+					assert.equal(status.confirmations, 7);
+					await expectBlocked(cancellation());
 				} else {
+					assert.equal((await read()).state, 'unresolved');
 					assert.equal(status.state, 'confirmed-after-cancellation');
 				}
 			};
 			const recoverCanceled = async (
 				wallet: Parameters<typeof recoverTestOpening>[0]
 			): ReturnType<typeof recoverTestOpening> => {
-				const saved = ledger().loadWalletData(marker);
-				assert(saved);
-				const canceled = JSON.parse(saved);
-				assert.equal(canceled.point, session.terms.point);
-				// Reorg or changed ancestry must stop before either signature.
-				let signed = false;
-				await assert.rejects(
-					recoverTestOpening(
-						{
-							...wallet,
-							signPsbt: async (): Promise<string> => {
-								signed = true;
-								throw new Error('Unexpected signing call');
-							}
-						},
-						ledger(),
-						session,
-						{ ...canceled, tip: '00'.repeat(32) }
-					),
-					/cancellation block/
-				);
-				assert.equal(signed, false);
+				const canceled = cancellation();
+				await expectBlocked({ ...canceled, tip: '00'.repeat(32) });
 				const result = await recoverTestOpening(
 					wallet,
 					ledger(),
@@ -146,6 +125,7 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 				await runExternalFundingRegtest(undefined, {
 					selfFund,
 					delay,
+					reorgCancellation,
 					onDelay,
 					recoverCanceled
 				});
@@ -156,7 +136,7 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 								'expiry-near',
 								'canceled-unconfirmed',
 								'confirmed-after-cancellation',
-								'signed-test-exit'
+								reorgCancellation ? 'reorged' : 'signed-test-exit'
 						  ]
 						: ['expiry-near']
 				);

@@ -112,6 +112,7 @@ export {
 } from './direct-funding/lnd-self-funding';
 export type {
 	ILndRegtestFunding,
+	ILndRegtestRecoveryStatus,
 	ISelfFundingTerms
 } from './direct-funding/lnd-self-funding';
 
@@ -120,3 +121,5 @@ export type {
 	ILndBackupFields,
 	LndBackupReader
 } from './direct-funding/lnd-recovery';
+
+export type { ILndFundingSpend } from './direct-funding/lnd-chain';

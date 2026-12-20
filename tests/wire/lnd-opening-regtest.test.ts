@@ -7,6 +7,7 @@ import { Transaction } from 'bitcoinjs-lib';
 import {
 	fundLndRegtestChannel,
 	getLndRegtestFundingStatus,
+	getLndRegtestRecoveryStatus,
 	ILndRegtestFunding,
 	IOpeningTerms,
 	observeLndOpening
@@ -57,6 +58,7 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				new FileStorage(join(dir, 'ledger.json'));
 			const phases: string[] = [];
 			const keys = { start: { funding: 0, payment: 0 }, count: 4 };
+			let recovery: () => ReturnType<typeof getLndRegtestRecoveryStatus>;
 			let reconcile: () => ReturnType<typeof getLndRegtestFundingStatus>;
 			const observe = async (event: IObservation): Promise<void> => {
 				const result = await observeLndOpening(
@@ -185,6 +187,8 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 					}),
 					/already attempted/
 				);
+				recovery = (): ReturnType<typeof getLndRegtestRecoveryStatus> =>
+					getLndRegtestRecoveryStatus(core, lnd, storage(), approved.requestId);
 				reconcile = (): ReturnType<typeof getLndRegtestFundingStatus> =>
 					getLndRegtestFundingStatus(core, storage(), approved.requestId);
 				assert.deepEqual(await reconcile(), {
@@ -196,7 +200,20 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				return id;
 			};
 			try {
-				await runExternalFundingRegtest(observe, { recoverOffline, selfFund });
+				let checkedClose = false;
+				await runExternalFundingRegtest(observe, {
+					recoverOffline,
+					selfFund,
+					onFundingSpent: async (closeId: string): Promise<void> => {
+						const status = await recovery();
+						assert.equal(status.state, 'funding-spent');
+						assert.deepEqual(status.spends, [
+							{ target: 'funding', txid: closeId, confirmations: 6 }
+						]);
+						checkedClose = true;
+					}
+				});
+				assert.equal(checkedClose, recoverOffline);
 				assert.deepEqual(
 					phases,
 					recoverOffline ? ['pending'] : ['pending', 'active']

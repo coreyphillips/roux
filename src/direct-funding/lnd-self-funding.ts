@@ -8,6 +8,12 @@ import {
 	Transaction
 } from 'bitcoinjs-lib';
 import {
+	findFundingSpends,
+	ILndFundingSpend,
+	ILndFundingCheckpoint,
+	stillOnChain
+} from './lnd-chain';
+import {
 	captureRecovery,
 	FundingRecoveryState,
 	readRecoveryState,
@@ -253,24 +259,28 @@ function loadAttempt(
 	return attempt;
 }
 
-/** Reconcile the unspent Bitcoin output with LND. This never signs or
- * authorizes publishing a historical state, even on a reported timeout. */
+export interface ILndRegtestRecoveryStatus extends ILndFundingCheckpoint {
+	state: FundingRecoveryState;
+	expiryHeight: number;
+	confirmations: number;
+	spends: ILndFundingSpend[];
+}
+
+/** Compare with a previously saved local observation. Preserve the original
+ * checkpoint across polls. A status never authorizes a signature or retry. */
 export async function getLndRegtestRecoveryStatus(
 	core: Core,
 	lnd: ILndRegtestFunding['lnd'],
 	storage: IWalletDataStorage,
-	requestId: string
-): Promise<{
-	state: FundingRecoveryState;
-	height: number;
-	tip: string;
-	expiryHeight: number;
-	confirmations: number;
-}> {
-	const { terms, recovery } = loadAttempt(storage, requestId);
+	requestId: string,
+	checkpoint?: ILndRegtestRecoveryStatus
+): Promise<ILndRegtestRecoveryStatus> {
+	const attempt = loadAttempt(storage, requestId);
+	const { terms, recovery, txid } = attempt;
 	check(recovery, 'No saved LND recovery record');
+	const prior = checkpoint && { ...checkpoint };
 	const tip = await regtestTip(core);
-	const status = await getLndRegtestFundingStatus(core, storage, requestId);
+	const status = await readFundingOutput(core, attempt, tip);
 	const view = await readRecoveryState(
 		openingEndpoint(lnd),
 		terms,
@@ -278,16 +288,55 @@ export async function getLndRegtestRecoveryStatus(
 		tip,
 		status
 	);
+	const { height } = view;
+	const spends =
+		status.output === 'unknown' && attempt.hex && attempt.state !== 'reserved'
+			? await findFundingSpends(core, decode(attempt.hex), height, tip)
+			: [];
+	let state = view.state;
+	if (spends.length) {
+		const spent = spends.some((s) => s.target === 'funding');
+		const conflict = spends.some((s) => s.target !== 'funding');
+		state =
+			spent && conflict
+				? 'unresolved'
+				: spent
+				? 'funding-spent'
+				: 'conflicting-input';
+	}
+	if (prior && !(await stillOnChain(core, prior, requestId, txid, height))) {
+		state = 'reorged';
+	} else if (
+		state === 'confirmed-after-cancellation' &&
+		(prior?.state !== 'canceled-unconfirmed' ||
+			prior.confirmations !== 0 ||
+			prior.expiryHeight !== recovery.expiryHeight ||
+			prior.height !== recovery.expiryHeight)
+	) {
+		// A closed-channel row cannot establish when cancellation was observed.
+		state = 'unresolved';
+	}
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
 		'Chain tip changed during recovery review'
 	);
 	return {
-		...view,
+		state,
+		height,
+		requestId,
+		txid,
+		spends,
 		tip,
 		expiryHeight: recovery.expiryHeight,
 		confirmations: status.confirmations
 	};
+}
+
+interface IFundingStatus {
+	txid: string;
+	lastStep: IFundingAttempt['state'];
+	output: 'unknown' | 'mempool' | 'confirmed';
+	confirmations: number;
 }
 
 /** Read-only reconciliation. An absent output may be spent, conflicted or
@@ -296,13 +345,17 @@ export async function getLndRegtestFundingStatus(
 	core: Core,
 	storage: IWalletDataStorage,
 	requestId: string
-): Promise<{
-	txid: string;
-	lastStep: IFundingAttempt['state'];
-	output: 'unknown' | 'mempool' | 'confirmed';
-	confirmations: number;
-}> {
-	const { txid, state, hex } = loadAttempt(storage, requestId);
+): Promise<IFundingStatus> {
+	const attempt = loadAttempt(storage, requestId);
+	return readFundingOutput(core, attempt);
+}
+
+async function readFundingOutput(
+	core: Core,
+	attempt: IFundingAttempt,
+	reviewedTip?: string
+): Promise<IFundingStatus> {
+	const { txid, state, hex } = attempt;
 	const unknown = {
 		txid,
 		lastStep: state,
@@ -313,10 +366,14 @@ export async function getLndRegtestFundingStatus(
 	check(hex, 'Missing signed transaction');
 	const tx = decode(hex);
 	check(
-		tx.getId() === txid && tx.outs.length === 1,
+		tx.getId() === txid &&
+			tx.outs.length === 1 &&
+			tx.ins.length === 2 &&
+			point(tx.ins[0]) === attempt.terms.payerPoint &&
+			point(tx.ins[1]) !== attempt.terms.payerPoint,
 		'Inconsistent signed transaction'
 	);
-	const tip = await regtestTip(core);
+	const tip = reviewedTip ?? (await regtestTip(core));
 	const output = await core.rpc<{
 		bestblock: string;
 		confirmations: number;

@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data in the same process. There is no live order service.
 
-## Reproduce the four cases
+## Reproduce the seven cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
 
@@ -17,6 +17,7 @@ reader="$PWD/tests/wire/lnd-scb/main.go"
 export PATH="$tools_dir:$PATH"
 ROUX_LND_OPENING_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-opening-regtest.test.ts
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-delayed-regtest.test.ts
+ROUX_LND_CONFLICT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-conflict-regtest.test.ts
 ```
 
 Allow several minutes for each delayed case. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
@@ -27,6 +28,9 @@ Allow several minutes for each delayed case. The tests use disposable wallets, n
 | Provider stops after signing its input | LND restarts with the opening pending. Roux checks the saved opening, signs and broadcasts. Core accepts the transaction but the test drops the reply. A fresh ledger reader finds the matching output without signing again. LND force-closes the confirmed channel, waits for maturity and sweeps to its own wallet. |
 | Funding waits 2,009 blocks | The provider stays offline. The miner includes the transaction with seven blocks left on LND's clock. Six confirmations arrive in time for LND to close and sweep normally. |
 | Funding waits 2,016 blocks | LND cancels while the funding transaction is in the mempool. After restart and six late confirmations, LND reports `channel not found` on force-close. The isolated recovery test uses the saved opening to return 99,500 sats to LND after a fixed 500 sat sweep fee. |
+| Cancellation block replaced | The same funding transaction confirms at the same height on a different branch. The old checkpoint reports `reorged` and the test refuses both recovery signatures. |
+| Payer input spent elsewhere | The monitor identifies the conflicting transaction in a block and then in the mempool after disconnection. The original funding transaction can still confirm. |
+| Provider input spent elsewhere | The same checks identify the provider's input. The payer's coin remains unspent on the conflicting branch. Roux refuses a second payment in both cases. |
 
 The two native force-close cases each recovered 99,816 sats after a 184 sat sweep fee in the test environment. Future fees can differ. The close and sweep are additional recovery transactions. Only the opening takes one Bitcoin transaction.
 
@@ -62,7 +66,7 @@ An output can be `mempool`, `confirmed` or `unknown`. A missing output can also 
 
 ## Monitor delayed funding
 
-`getLndRegtestRecoveryStatus(core, lnd, storage, requestId)` returns a read-only snapshot with the block height, tip hash, expected expiry height, confirmations and one of the following states. It requires a saved recovery record and a common regtest chain tip. A changed tip during review can cause the lookup to fail.
+`getLndRegtestRecoveryStatus(core, lnd, storage, requestId, checkpoint?)` returns a read-only snapshot with the request ID, original txid, block height, tip hash, expected expiry height, confirmations, observed spends and one of the following states. It requires a saved recovery record and a common regtest chain tip. Changed tips, inconsistent evidence or RPC failures can interrupt the lookup. Preserve the existing records on error.
 
 | State | Meaning |
 | --- | --- |
@@ -70,19 +74,34 @@ An output can be `mempool`, `confirmed` or `unknown`. A missing output can also 
 | `expiry-near` | The pending channel is inside the monitoring margin. |
 | `open` | LND lists the channel and the funding output is confirmed. The peer can still be offline. |
 | `canceled-unconfirmed` | LND has canceled the opening and Core still sees the unconfirmed output. |
-| `confirmed-after-cancellation` | LND reports the matching `FUNDING_CANCELED` record with zero channel ID, expected peer, capacity and balance. Neither the open nor pending list contains this point. First inclusion was strictly after the saved deadline and depth is at least six blocks or the negotiated depth, whichever is larger. |
-| `unresolved` | Evidence is missing or inconsistent, the output has been spent, or the late confirmation is ambiguous or too shallow. |
+| `confirmed-after-cancellation` | A local cancellation checkpoint from the expiry block is still on the active chain. LND reports the matching `FUNDING_CANCELED` record with zero channel ID, expected peer, capacity and balance. Neither the open nor pending list contains this point. First inclusion was strictly after the saved deadline and depth is at least six blocks or the negotiated depth, whichever is larger. |
+| `conflicting-input` | A different transaction spends the exact payer or provider input. |
+| `funding-spent` | A transaction spends the channel output. This can be a close. A spend alone cannot establish that the owner received a sweep. |
+| `reorged` | The chain is shorter than the saved checkpoint or a different block occupies that height. This takes precedence over the current observations. |
+| `unresolved` | Evidence is missing, inconsistent or outside the search window. This includes late confirmation without an observed cancellation and insufficient depth. |
 
 **No status authorizes a signature, retry, unlock or close.** An opening can be canceled while the original transaction remains valid.
+
+## Check the earlier observation after a fork
+
+Save the returned snapshot in trusted local storage when observing a confirmation, conflict or cancellation. Pass that exact snapshot as the optional fifth argument on later reads. The caller retains it across restarts. Keep the original evidence when a fork is detected. Replacing it with the latest snapshot discards the comparison. Without a checkpoint the lookup can only describe the current view.
+
+The lookup checks the request and transaction IDs, then compares the saved hash at its original height with [Core's active chain](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/getblockhash/). For late confirmation, supply the original `canceled-unconfirmed` snapshot observed at the exact expiry height with zero confirmations. Never use a provider-supplied checkpoint. The snapshot alone cannot prove that the channel never updated.
+
+If [gettxout](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/) cannot find the signed funding output, the monitor checks both input outpoints and the channel output. It reads [mempool spenders](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxspendingprevout/) before and after walking up to **12 blocks** back from the shared tip. It rejects changes between those two mempool reads. Each `spends` entry identifies the target (`payer`, `provider` or `funding`), spending txid and depth. Zero depth means the spender was in the local mempool. The original transaction spending its two inputs is expected. An empty result cannot prove that either input is safe to reuse. The 12-block bound limits local RPC work and has no finality meaning.
+
+The two conflict tests use the isolated miner to include a competing transaction spending one fixture coin back to the same wallet. They disconnect that block, mine an empty branch and observe the conflict in the mempool. The miner then includes the original signed funding transaction for six confirmations and disconnects those blocks as well. The saved observations detect both forks. Each run counts one funding signature request, one submission and no explicit unlock through Roux. Attempts with the same request ID and with a new ID for the reserved coin both fail.
 
 ## How the late recovery test works
 
 The disposable miner holds the signed transaction in its mempool for the full [LND timeout](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3291-L3352). The test saves the exact cancellation block and outpoint while unconfirmed, restarts LND and only then permits inclusion. It checks that the cancellation block remains on the same chain. A mismatched block hash must stop the test before either signature.
 
-Only the test harness has access to WalletKit signing. It checks the saved commitment again, prepares the sweep first and asks stock LND to sign the two PSBTs. No private keys leave LND. Core rejects a premature sweep. After the 144-block relative delay the harness confirms the exact payout in LND. The provider has been offline since before the payer signed.
+The reorg case disconnects the cancellation block plus six descendants and mines a different branch. The same funding transaction reaches seven confirmations on the new branch. The old cancellation checkpoint now returns `reorged`. The test calls the recovery guard with a signing stub that fails if invoked and checks zero calls.
+
+Only the test harness has access to WalletKit signing. In the separate run with intact history, it checks the saved commitment again, prepares the sweep first and asks stock LND to sign the two PSBTs. No private keys leave LND. Core rejects a premature sweep. After the 144-block relative delay the harness confirms the exact payout in LND. The provider has been offline since before the payer signed.
 
 **Never broadcast a historical commitment for a channel that could have activated or updated.** An old commitment may be [revoked](https://github.com/lightning/bolts/blob/master/03-transactions.md#to_local-output), allowing the peer to take the delayed output. This fixture controls the entire history of a never-active channel. A backup and a status snapshot alone cannot establish that history.
 
 ## Remaining limits
 
-Regtest only. The experiment relies on trusted local nodes, an intact LND database and a single ledger writer. It cannot guarantee an active link, eventual confirmation or recovery after data loss. Real reorgs, conflicts, missed cancellation events, delayed publication and crash-safe cancellation need separate tests. A third-party payer with only a node URI still lacks the owner's authenticated local view.
+Regtest only. The experiment relies on trusted local nodes, an intact LND database and a single ledger writer. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, delayed publication, a channel that has updated or crash-safe cancellation. A third-party payer with only a node URI still lacks the owner's authenticated local view.

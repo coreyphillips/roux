@@ -15,10 +15,20 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+/** One conditional write. A null expectation requires an absent key. */
+export interface IWalletChange {
+	key: string;
+	expected: string | null;
+	value: string;
+}
+
 /** The store shape beignet's engines persist through. */
 export interface IWalletDataStorage {
 	saveWalletData(key: string, value: string): void;
 	loadWalletData(key: string): string | null;
+	/** Check every expectation, then commit all rows durably or throw.
+	 * The self-funding writer requires this capability. */
+	commitWalletData?(changes: readonly IWalletChange[]): void;
 }
 
 /**
@@ -73,11 +83,59 @@ export class FileStorage implements IWalletDataStorage {
 	saveWalletData(key: string, value: string): void {
 		const rows = this.load();
 		rows[key] = value;
+		this.replace(rows, false);
+	}
+
+	/** One synchronous writer per file. External processes must not race
+	 * the read and replacement. A failed flush is an uncertain commit. */
+	commitWalletData(changes: readonly IWalletChange[]): void {
+		const rows = this.load();
+		const seen = new Set<string>();
+		for (const { key, expected, value } of changes) {
+			if (
+				seen.has(key) ||
+				(rows[key] ?? null) !== expected ||
+				typeof value !== 'string'
+			)
+				throw new Error('Wallet data changed during commit');
+			seen.add(key);
+			rows[key] = value;
+		}
+		this.replace(rows, true);
+	}
+
+	private replace(rows: Record<string, string>, durable: boolean): void {
 		const dir = path.dirname(this.filePath);
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-		fs.writeFileSync(tmp, JSON.stringify(rows), { mode: 0o600 });
-		fs.renameSync(tmp, this.filePath);
+		const tmp =
+			this.filePath +
+			'.' +
+			process.pid +
+			'.' +
+			process.hrtime.bigint() +
+			'.tmp';
+		const fd = fs.openSync(tmp, 'wx', 0o600);
+		let renamed = false;
+		try {
+			try {
+				fs.writeFileSync(fd, JSON.stringify(rows));
+				if (durable) fs.fsyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
+			fs.renameSync(tmp, this.filePath);
+			renamed = true;
+			if (durable) {
+				const directory = fs.openSync(dir, 'r');
+				try {
+					fs.fsyncSync(directory);
+				} finally {
+					fs.closeSync(directory);
+				}
+			}
+		} finally {
+			if (!renamed) fs.rmSync(tmp, { force: true });
+		}
 	}
 
 	loadWalletData(key: string): string | null {

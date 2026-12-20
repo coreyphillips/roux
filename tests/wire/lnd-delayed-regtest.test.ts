@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileStorage } from '../../src/storage';
 import {
+	captureLndRegtestCheckpoint,
+	loadLndRegtestCheckpoint,
 	fundLndRegtestChannel,
 	getLndRegtestRecoveryStatus,
 	ILndRegtestRecoveryStatus,
@@ -33,7 +35,7 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 				new FileStorage(join(root, 'ledger.json'));
 			const requestId = randomBytes(32).toString('hex');
 			let session: Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'>;
-			const marker = 'test:funding-cancellation:' + requestId;
+
 			const read = (
 				checkpoint?: ILndRegtestRecoveryStatus
 			): ReturnType<typeof getLndRegtestRecoveryStatus> =>
@@ -53,9 +55,8 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 				return id;
 			};
 			const cancellation = (): ILndRegtestRecoveryStatus => {
-				const saved = ledger().loadWalletData(marker);
-				assert(saved);
-				const canceled = JSON.parse(saved);
+				const canceled = loadLndRegtestCheckpoint(ledger(), requestId);
+				assert(canceled);
 				assert.equal(canceled.txid + ':0', session.terms.point);
 				return canceled;
 			};
@@ -76,7 +77,7 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 						session,
 						checkpoint
 					),
-					/cancellation block/
+					/cancellation block|Checkpoint differs/
 				);
 				assert.equal(signed, false);
 			};
@@ -97,13 +98,30 @@ describe('Delayed LND funding on the stock 2016-block clock', function () {
 					);
 				} else if (stage === 'canceled') {
 					assert.equal(status.state, 'canceled-unconfirmed');
-					ledger().saveWalletData(marker, JSON.stringify(status));
+					assert.deepEqual(
+						await captureLndRegtestCheckpoint(
+							session.core,
+							session.lnd,
+							ledger(),
+							requestId
+						),
+						status
+					);
+					await assert.rejects(
+						captureLndRegtestCheckpoint(
+							session.core,
+							session.lnd,
+							ledger(),
+							requestId
+						),
+						/already retained/
+					);
 				} else if (stage === 'reorged') {
 					assert.equal(status.state, 'reorged');
 					assert.equal(status.confirmations, 7);
 					await expectBlocked(cancellation());
 				} else {
-					assert.equal((await read()).state, 'unresolved');
+					assert.deepEqual(await read(), status);
 					assert.equal(status.state, 'confirmed-after-cancellation');
 				}
 			};

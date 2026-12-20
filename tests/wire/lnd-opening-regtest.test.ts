@@ -166,6 +166,7 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				await assert.rejects(
 					fundLndRegtestChannel(options, {
 						saveWalletData: (): void => {},
+						commitWalletData: (): void => {},
 						loadWalletData: (): null => null
 					}),
 					/retain self-funding recovery data/
@@ -195,7 +196,7 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 					txid: id,
 					output: 'mempool',
 					confirmations: 0,
-					lastStep: recoverOffline ? 'signed' : 'submitted'
+					lastStep: recoverOffline ? 'publishing' : 'submitted'
 				});
 				return id;
 			};

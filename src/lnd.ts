@@ -106,6 +106,11 @@ export type {
 } from './direct-funding/lnd-opening';
 
 export {
+	listLndRegtestFundingAttempts,
+	loadLndRegtestCheckpoint
+} from './direct-funding/lnd-journal';
+export {
+	captureLndRegtestCheckpoint,
 	fundLndRegtestChannel,
 	getLndRegtestFundingStatus,
 	getLndRegtestRecoveryStatus

@@ -2,9 +2,9 @@
 
 Use a separate Bitcoin Core wallet and LND under the same owner's control. Beignet opens a v1 anchor channel and signs its own Bitcoin input first. Roux checks the opening against both local nodes. The owner can publish the transaction without sending a signature to the provider.
 
-This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data in the same process. There is no live order service.
+This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The crash tests run the owner in a separate process. There is no live order service.
 
-## Reproduce the seven cases
+## Reproduce the 17 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests build a local backup reader against that tree. The unit tests need no Go toolchain.
 
@@ -18,9 +18,10 @@ export PATH="$tools_dir:$PATH"
 ROUX_LND_OPENING_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-opening-regtest.test.ts
 ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-delayed-regtest.test.ts
 ROUX_LND_CONFLICT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-conflict-regtest.test.ts
+ROUX_LND_CRASH_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-crash-regtest.test.ts
 ```
 
-Allow several minutes for each delayed case. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover seven cases. The last suite covers ten owner interruptions described below. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -52,17 +53,60 @@ Roux checks the funding outpoint, peer, capacity and locally derived funding and
 
 The local test policy requires **more than 144 blocks plus the negotiated depth** remaining. Roux rechecks the countdown against the same chain tip before signing and again before publication. This margin gives time for monitoring. It cannot guarantee inclusion or make signed transaction bytes expire.
 
-## Interrupted attempts
+## Recover after the app closes
 
-Keep the ledger private. A signed record can contain a publishable transaction. Preserve the original request ID, wallet and ledger across restarts. After any uncertain result use `getLndRegtestFundingStatus(core, storage, requestId)`. It returns the last recorded step and Core's current view of the exact unspent output. It never unlocks, signs or rebroadcasts.
+Keep the original ledger private. It can contain a publishable transaction and the encrypted channel backup. Keep the original wallet and LND database. A fresh app process can discover the request IDs and compare the last saved step with current observations.
 
-| Last step | What it means |
+```ts
+import { FileStorage } from 'roux/storage';
+import {
+  listLndRegtestFundingAttempts,
+  getLndRegtestFundingStatus,
+  getLndRegtestRecoveryStatus
+} from 'roux/lnd';
+
+const ledger = new FileStorage(existingWalletPath);
+for (const { requestId } of listLndRegtestFundingAttempts(ledger)) {
+  const funding = await getLndRegtestFundingStatus(core, ledger, requestId);
+  const recovery = await getLndRegtestRecoveryStatus(core, lnd, ledger, requestId);
+  // Show the last step, current output and channel status independently.
+  showReview(funding.lastStep, funding.output, recovery.state);
+}
+```
+
+The caller supplies the existing path, local RPC connections and review UI. These lookups never sign, broadcast, unlock or change storage. The index covers new attempts. For older unindexed records, keep the original request ID and query it directly. An empty list cannot prove a payment was never attempted.
+
+| Last step | What a restart can establish |
 | --- | --- |
-| `reserved` | The local attempt began. The wallet may have locked the coin or signed. |
-| `signed` | The signed transaction was saved. Publication may already have succeeded. |
-| `submitted` | Core returned the expected txid. Confirmation and activation are separate. |
+| `reserved` | The request, selected coin, terms, expiry and backup were saved together. Core may have locked the coin. |
+| `signing` | The app prepared to call the wallet. It can die after the wallet signs but before saving the returned bytes. |
+| `signed` | The verified signed bytes are on disk. Older ledgers used this step for an unknown broadcast result too. |
+| `publishing` | The app prepared to broadcast. Core may already have accepted the transaction even if no reply reached the app. |
+| `submitted` | Core returned the expected txid. Confirmation and activation remain separate. |
 
-An output can be `mempool`, `confirmed` or `unknown`. A missing output can also mean a conflict, reorg or closed channel. Never infer permission to retry or unlock from absence. The helper refuses reuse of the request or coin. A failed attempt can leave a persistent wallet lock. This experiment has no automatic cancellation or lock release.
+An output can be `mempool`, `confirmed` or `unknown`. A missing output can also mean a conflict, reorg or closed channel. Never infer permission to retry or unlock from absence. The helper refuses reuse of the request or coin. A failed attempt can leave a persistent wallet lock. This experiment has no automatic cancellation, lock release, replay or replacement payment.
+
+### Storage contract
+
+Use one writer per ledger file, including any other code sharing the file. The self-funding writer requires `commitWalletData(changes)`. A custom store must check each expected old value, commit every new value together, and report any durability error. An expected value of `null` requires an absent key. Plain single-row stores cannot initiate a new opening. The reader still accepts the earlier storage interface.
+
+`FileStorage` writes the batch to an exclusive owner-only temporary file in the same directory, [syncs the file](https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncsyncfd), renames it over the ledger and syncs the directory. It then reads the committed rows back before continuing. Ignore leftover temporary files after a crash and keep them private. A failure after rename can leave the new ledger visible. Stop and reconcile the original request on any error. These tests cover process interruption on a local filesystem. They do not establish hardware power-loss guarantees or serialize independent processes.
+
+### Forced shutdown tests
+
+Each test terminates only a disposable owner child with `SIGKILL`. A new process gets the same ledger path and local connections without the original request ID. The provider stays offline. Core and LND keep running during the interruption.
+
+| Stop point | Expected result |
+| --- | --- |
+| Immediately before and after the wallet lock | Both restart at `reserved`. The local reservation survives in both cases. Core holds the lock only after the RPC. |
+| Immediately before and after wallet signing | Both restart at `signing`. No funding transaction was submitted. |
+| After saving the verified bytes | The restart finds `signed` and retains the exact bytes. |
+| Immediately before and after submission | Both restart at `publishing`. Only the second run finds the transaction in Core's mempool. |
+| After saving Core's acceptance | The restart finds `submitted` and the exact transaction. |
+| One block before cancellation, offline until late confirmation | No trusted observation exists. The monitor reports `unresolved`. |
+| One block before cancellation, then before and after committing the cancellation observation | The first interrupted write leaves no observation. A fresh local review while still at expiry saves the checkpoint. It survives owner death and an LND restart. Six late confirmations then report `confirmed-after-cancellation`. |
+
+The eight funding tests reject a repeat with the same request ID and a fresh request for the same coin. The two published cases also follow a native force-close and sweep. The two cancellation tests never request recovery signatures. The unit tests additionally stop the process on each side of the ledger rename and inject file and directory sync failures.
 
 ## Monitor delayed funding
 
@@ -84,9 +128,9 @@ An output can be `mempool`, `confirmed` or `unknown`. A missing output can also 
 
 ## Check the earlier observation after a fork
 
-Save the returned snapshot in trusted local storage when observing a confirmation, conflict or cancellation. Pass that exact snapshot as the optional fifth argument on later reads. The caller retains it across restarts. Keep the original evidence when a fork is detected. Replacing it with the latest snapshot discards the comparison. Without a checkpoint the lookup can only describe the current view.
+Use `captureLndRegtestCheckpoint(core, lnd, storage, requestId)` to make a fresh local observation and save it once. It accepts an open channel, a competing input spend, a spent funding output or an unconfirmed cancellation observed at the exact expiry height. It never accepts a caller-supplied snapshot. The first checkpoint is immutable. Read it with `loadLndRegtestCheckpoint(storage, requestId)`. The normal recovery lookup automatically compares it with [Core's active chain](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/getblockhash/).
 
-The lookup checks the request and transaction IDs, then compares the saved hash at its original height with [Core's active chain](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/getblockhash/). For late confirmation, supply the original `canceled-unconfirmed` snapshot observed at the exact expiry height with zero confirmations. Never use a provider-supplied checkpoint. The snapshot alone cannot prove that the channel never updated.
+An optional fifth argument can still compare a previous local snapshot for a reorg. It cannot replace a saved observation or establish late confirmation on its own. If the owner misses cancellation and returns after inclusion, the result is unresolved. Do not reconstruct the missing observation from the closing row or the provider. A checkpoint alone cannot prove that the channel never updated.
 
 If [gettxout](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/) cannot find the signed funding output, the monitor checks both input outpoints and the channel output. It reads [mempool spenders](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxspendingprevout/) before and after walking up to **12 blocks** back from the shared tip. It rejects changes between those two mempool reads. Each `spends` entry identifies the target (`payer`, `provider` or `funding`), spending txid and depth. Zero depth means the spender was in the local mempool. The original transaction spending its two inputs is expected. An empty result cannot prove that either input is safe to reuse. The 12-block bound limits local RPC work and has no finality meaning.
 
@@ -104,4 +148,4 @@ Only the test harness has access to WalletKit signing. In the separate run with 
 
 ## Remaining limits
 
-Regtest only. The experiment relies on trusted local nodes, an intact LND database and a single ledger writer. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, delayed publication, a channel that has updated or crash-safe cancellation. A third-party payer with only a node URI still lacks the owner's authenticated local view.
+Regtest only. The experiment relies on trusted local nodes, an intact LND database and a single ledger writer. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The tests use one isolated regtest miner. They do not model competing miners, live relay policy, extended outages, delayed publication, a channel that has updated, concurrent writers, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.

@@ -10,7 +10,10 @@ import {
 import type { Session } from './session';
 import { exitProcess, IFixture } from './exit-process';
 
+import { exerciseRescan, resumable } from './exit-rescan';
+
 export const forks = [
+	...resumable,
 	'fork-close',
 	'fork-payout',
 	'fork-peer',
@@ -96,11 +99,16 @@ export async function exerciseOutages(
 
 	if (mode.startsWith('fork-')) {
 		const deep = mode.startsWith('fork-deep-');
+		const resume = resumable.find((item) => item === mode);
 		const input =
 			mode === 'fork-input' ||
 			mode === 'fork-deep-payer' ||
-			mode === 'fork-deep-provider';
-		const payout = mode === 'fork-payout' || mode === 'fork-deep-payout';
+			mode === 'fork-deep-provider' ||
+			mode === 'fork-resume-provider';
+		const payout =
+			mode === 'fork-payout' ||
+			mode === 'fork-deep-payout' ||
+			mode === 'fork-resume-payout';
 		const status = (
 			prior?: ILndRegtestRecoveryStatus
 		): Promise<ILndRegtestRecoveryStatus> => {
@@ -116,10 +124,11 @@ export async function exerciseOutages(
 		};
 		let prior: ILndRegtestRecoveryStatus | undefined;
 		if (input) {
-			if (deep) {
-				await fixture.mine(18);
+			if (deep || resume) {
+				if (resume) await fixture.mine(200);
+				await fixture.mine(resume ? 100 : 18);
 				prior = await status();
-				assert.equal(prior.confirmations, 24);
+				assert.equal(prior.confirmations, resume ? 306 : 24);
 			}
 			await cut('reviewed');
 		} else {
@@ -136,6 +145,10 @@ export async function exerciseOutages(
 				await fixture.mine(1);
 			}
 			if (deep) await fixture.mine(23);
+			if (resume) {
+				await fixture.mine(200);
+				await fixture.mine(105);
+			}
 			await cut(payout ? 'complete' : 'waiting');
 		}
 		const calls = ['signPsbt', 'signPsbt', 'publish'];
@@ -153,6 +166,16 @@ export async function exerciseOutages(
 			input ? [] : payout ? [...calls, 'publish'] : calls
 		);
 		const unchanged = snapshot();
+		if (resume)
+			return exerciseRescan(
+				resume,
+				file,
+				session,
+				fixture,
+				effects,
+				unchanged,
+				prior
+			);
 		// Derive the expected block independently of the miner. Never send
 		// its height or the competitor's transaction ID to the owner.
 		const expectedDepth: Partial<Record<Mode, number>> = {

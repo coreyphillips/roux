@@ -113,7 +113,8 @@ export {
 	captureLndRegtestCheckpoint,
 	fundLndRegtestChannel,
 	getLndRegtestFundingStatus,
-	getLndRegtestRecoveryStatus
+	getLndRegtestRecoveryStatus,
+	resumeLndRegtestRecoveryScan
 } from './direct-funding/lnd-self-funding';
 export type {
 	ILndRegtestFunding,
@@ -128,3 +129,5 @@ export type {
 } from './direct-funding/lnd-recovery';
 
 export type { ILndFundingSpend } from './direct-funding/lnd-chain';
+
+export type { ILndRegtestScanPending } from './direct-funding/lnd-rescan';

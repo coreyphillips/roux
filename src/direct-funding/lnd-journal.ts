@@ -75,6 +75,18 @@ function commit(storage: IWalletDataStorage, changes: IWalletChange[]): void {
 	}
 }
 
+// Two storage handles can point at the same ledger. Never write a scan
+// cursor through the second handle, even if the ledger index is missing.
+export function hasFundingJournal(
+	storage: IWalletDataStorage,
+	requestId: string
+): boolean {
+	return (
+		storage.loadWalletData(indexKey) !== null ||
+		storage.loadWalletData(requestKey(requestId)) !== null
+	);
+}
+
 export function loadAttempt(
 	storage: IWalletDataStorage,
 	requestId: string

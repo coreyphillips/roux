@@ -20,7 +20,10 @@ import {
 	reserveFunding,
 	retainCheckpoint
 } from '../../src/direct-funding/lnd-journal';
-import type { ILndRegtestRecoveryStatus } from '../../src/lnd';
+import {
+	ILndRegtestRecoveryStatus,
+	resumeLndRegtestRecoveryScan
+} from '../../src/lnd';
 
 const requestId = '11'.repeat(32);
 const txid = '22'.repeat(32);
@@ -154,6 +157,22 @@ describe('LND funding journal', function () {
 		assert.equal(wallet.loadWalletData('request'), 'reserved');
 		assert.equal(wallet.loadWalletData('coin'), 'owner');
 		assert.equal(wallet.loadWalletData('other'), 'ok');
+	});
+
+	it('refuses a separate scan handle pointing to the funding ledger', async () => {
+		reserveFunding(wallet, initial);
+		const bytes = readFileSync(file);
+		await assert.rejects(
+			resumeLndRegtestRecoveryScan(
+				{ rpc: async () => assert.fail('Unexpected scan RPC') },
+				{ host: 'localhost', ca: '', macaroonHex: '' },
+				wallet,
+				requestId,
+				new FileStorage(file)
+			),
+			/Separate rescan storage/
+		);
+		assert.deepEqual(readFileSync(file), bytes);
 	});
 
 	it('rejects links that could split a wallet or replace the lock', () => {

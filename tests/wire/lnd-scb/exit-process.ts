@@ -23,6 +23,7 @@ export interface IFixture {
 	publish(hex: string): Promise<string>;
 	mine(count: number): Promise<void>;
 	replace(height: number): Promise<void>;
+	changeBranch?(): Promise<void>;
 }
 
 interface IMessage {
@@ -53,6 +54,7 @@ export function exitProcess(
 	interrupt?: string,
 	begin = false,
 	control?:
+		| { rescan: true }
 		| { at: Stage; ready: () => Promise<void> }
 		| { outage: (stopOwner: IOutage['stopOwner']) => Promise<void> }
 ): Promise<Observed | 'killed'> {
@@ -60,6 +62,7 @@ export function exitProcess(
 	const outage = control && 'outage' in control ? control.outage : undefined;
 	const job: IJob = {
 		coordinated: !!outage,
+		rescan: !!control && 'rescan' in control,
 		file,
 		walletFile: fixture.walletFile,
 		raceAt: race?.at,

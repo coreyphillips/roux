@@ -2,8 +2,8 @@
 import { Transaction } from 'bitcoinjs-lib';
 import type { BitcoinCoreChain } from '../swaps/bitcoin-core-chain';
 
-type Core = Pick<BitcoinCoreChain, 'rpc'>;
-interface IPrevout {
+export type Core = Pick<BitcoinCoreChain, 'rpc'>;
+export interface IPrevout {
 	txid: string;
 	vout: number;
 }
@@ -14,7 +14,7 @@ export interface ILndFundingSpend {
 	confirmations: number;
 }
 
-function hash(value: string): string {
+export function hash(value: string): string {
 	if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))
 		throw new Error('Invalid Core hash');
 	return value;
@@ -54,11 +54,11 @@ function samePoint(a: Partial<IPrevout>, b: IPrevout): boolean {
 	return a.txid === b.txid && a.vout === b.vout;
 }
 
-interface IChainBlock {
+export interface IChainBlock {
 	height: number;
 	hash: string;
 }
-interface ISpend {
+export interface ISpend {
 	index: number;
 	txid: string;
 	confirmations: number;
@@ -102,6 +102,48 @@ async function commonAncestor(
 	}
 }
 
+export async function mempoolSpenders(
+	core: Core,
+	points: IPrevout[]
+): Promise<(string | undefined)[]> {
+	const rows = await core.rpc<(IPrevout & { spendingtxid?: string })[]>(
+		'gettxspendingprevout',
+		[points]
+	);
+	if (
+		rows.length !== points.length ||
+		!rows.every((r, i) => samePoint(r, points[i]))
+	)
+		throw new Error('Mismatched spending prevouts');
+	return rows.map((row) =>
+		row.spendingtxid === undefined ? undefined : hash(row.spendingtxid)
+	);
+}
+
+export async function blockSpenders(
+	core: Core,
+	points: IPrevout[],
+	blockHash: string,
+	height: number
+): Promise<{ parent: string; found: Pick<ISpend, 'index' | 'txid'>[] }> {
+	const found: Pick<ISpend, 'index' | 'txid'>[] = [];
+	const block = await core.rpc<{
+		hash: string;
+		height: number;
+		previousblockhash: string;
+		tx: { txid: string; vin: Partial<IPrevout>[] }[];
+	}>('getblock', [blockHash, 2]);
+	if (block.hash !== blockHash || block.height !== height)
+		throw new Error('Inconsistent funding block');
+	for (const tx of block.tx) {
+		for (const input of tx.vin) {
+			const index = points.findIndex((point) => samePoint(input, point));
+			if (index >= 0) found.push({ index, txid: hash(tx.txid) });
+		}
+	}
+	return { parent: hash(block.previousblockhash), found };
+}
+
 /** Check the mempool around a walk back from one tip. When a saved block
  * was displaced, cover the entire replacement branch and verify its join. */
 export async function findOutpointSpends(
@@ -118,19 +160,7 @@ export async function findOutpointSpends(
 		Math.min(height, 12),
 		ancestor ? height - ancestor.height : 0
 	);
-	const mempool = async (): Promise<(string | undefined)[]> => {
-		const rows = await core.rpc<(IPrevout & { spendingtxid?: string })[]>(
-			'gettxspendingprevout',
-			[points]
-		);
-		if (
-			rows.length !== points.length ||
-			!rows.every((r, i) => samePoint(r, points[i]))
-		)
-			throw new Error('Mismatched spending prevouts');
-		return rows.map((row) => row.spendingtxid);
-	};
-	const before = await mempool();
+	const before = await mempoolSpenders(core, points);
 	const spends: ISpend[] = [];
 	const add = (index: number, txid: string, confirmations: number): void => {
 		if (spends.some((spend) => spend.index === index))
@@ -146,26 +176,19 @@ export async function findOutpointSpends(
 	if (ancestor?.height === height && blockHash !== ancestor.hash)
 		throw new Error('Inconsistent common ancestor');
 	for (let depth = 1; depth <= depthLimit; depth++) {
-		const block = await core.rpc<{
-			hash: string;
-			height: number;
-			previousblockhash: string;
-			tx: { txid: string; vin: Partial<IPrevout>[] }[];
-		}>('getblock', [blockHash, 2]);
-		if (block.hash !== blockHash || block.height !== height - depth + 1)
-			throw new Error('Inconsistent funding block');
-		for (const tx of block.tx) {
-			for (const input of tx.vin) {
-				const index = points.findIndex((point) => samePoint(input, point));
-				if (index >= 0) add(index, tx.txid, depth);
-			}
-		}
-		blockHash = hash(block.previousblockhash);
+		const { parent, found } = await blockSpenders(
+			core,
+			points,
+			blockHash,
+			height - depth + 1
+		);
+		for (const { index, txid } of found) add(index, txid, depth);
+		blockHash = parent;
 		if (ancestor?.height === height - depth && blockHash !== ancestor.hash)
 			throw new Error('Inconsistent common ancestor');
 	}
 	// A replacement or eviction need not change the chain tip.
-	const after = await mempool();
+	const after = await mempoolSpenders(core, points);
 	if (!after.every((id, i) => id === before[i]))
 		throw new Error('Funding spend changed during review');
 	if (ancestor && (await core.rpc('getbestblockhash')) !== tip.hash)
@@ -180,6 +203,16 @@ export async function findFundingSpends(
 	tip: string,
 	displaced?: IChainBlock
 ): Promise<ILndFundingSpend[]> {
+	const spends = await findOutpointSpends(
+		core,
+		fundingPoints(funding),
+		{ height, hash: tip },
+		displaced
+	);
+	return fundingSpenders(funding, spends);
+}
+
+export function fundingPoints(funding: Transaction): IPrevout[] {
 	if (funding.ins.length !== 2 || funding.outs.length !== 1)
 		throw new Error('Unexpected funding shape');
 	const fundingId = funding.getId();
@@ -188,13 +221,15 @@ export async function findFundingSpends(
 		vout: input.index
 	}));
 	points.push({ txid: fundingId, vout: 0 });
+	return points;
+}
+
+export function fundingSpenders(
+	funding: Transaction,
+	spends: ISpend[]
+): ILndFundingSpend[] {
+	const fundingId = funding.getId();
 	const targets = ['payer', 'provider', 'funding'] as const;
-	const spends = await findOutpointSpends(
-		core,
-		points,
-		{ height, hash: tip },
-		displaced
-	);
 	return spends
 		.filter((row) => row.txid !== fundingId)
 		.map(({ index, ...row }) => ({

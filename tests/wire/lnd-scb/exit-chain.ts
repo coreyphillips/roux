@@ -2,6 +2,8 @@
  * An empty mempool or a missing coin is never permission to publish again. */
 import assert from 'node:assert/strict';
 import { address, networks, Transaction } from 'bitcoinjs-lib';
+import type { IWalletDataStorage } from '../../../src/storage';
+import { resumeOutpointScan } from '../../../src/direct-funding/lnd-rescan';
 import type { ILndRegtestFunding } from '../../../src/lnd';
 import { openingEndpoint } from '../../../src/direct-funding/lnd-opening';
 import { findOutpointSpends } from '../../../src/direct-funding/lnd-chain';
@@ -9,7 +11,13 @@ import { localInfo } from '../../../src/direct-funding/lnd-recovery';
 import { checkCancellation } from './archived-opening';
 import { Advance, ExitJournal, IBlock } from './exit-journal';
 
-type Session = Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'>;
+interface IScan {
+	store: IWalletDataStorage;
+	requestId: string;
+}
+type Session = Pick<ILndRegtestFunding, 'core' | 'lnd' | 'terms'> & {
+	scan?: IScan;
+};
 type Publish = (hex: string) => Promise<string>;
 interface ICoin {
 	bestblock: string;
@@ -40,7 +48,8 @@ export async function checkRecoveryBlock(
 	core: Session['core'],
 	tip: IBlock,
 	pin: IPin,
-	later: readonly IPin[] = []
+	later: readonly IPin[] = [],
+	scan?: IScan
 ): Promise<void> {
 	const { block } = pin;
 	if (
@@ -64,12 +73,26 @@ export async function checkRecoveryBlock(
 					: role + ' spend'
 		}));
 	});
-	const spends = await findOutpointSpends(
-		core,
-		watched.map((item) => item.point),
-		tip,
-		block
-	);
+	const points = watched.map((item) => item.point);
+	const spends = scan
+		? await resumeOutpointScan(
+				core,
+				scan.store,
+				scan.requestId,
+				points,
+				block,
+				tip
+		  )
+		: await findOutpointSpends(core, points, tip, block);
+	if (!Array.isArray(spends))
+		throw new Error(
+			[
+				'Scan pending',
+				spends.phase,
+				spends.cursorHeight,
+				spends.restarted ? 'restarted' : 'saved'
+			].join(' ')
+		);
 	for (const { index, txid, confirmations } of spends) {
 		const { label, expected } = watched[index];
 		if (txid === expected) continue;
@@ -105,7 +128,14 @@ export async function checkTip(
 	);
 	const tip = { hash: info.bestblockhash, height: info.blocks };
 	for (const [index, pin] of pins.entries())
-		await checkRecoveryBlock(core, tip, pin, pins.slice(index + 1));
+		await checkRecoveryBlock(
+			core,
+			tip,
+			pin,
+			pins.slice(index + 1),
+			session.scan
+		);
+	if (session.scan) throw new Error('No displaced recovery block');
 	const tips =
 		await core.rpc<{ status: string; hash: string }[]>('getchaintips');
 	assert(

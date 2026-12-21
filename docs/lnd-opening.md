@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 75 regtest cases
+## Reproduce the 78 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
@@ -28,7 +28,7 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-histor
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and ten cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and thirteen cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -199,9 +199,36 @@ If [gettxout](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/) ca
 
 The monitor compares [mempool spenders](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxspendingprevout/) before and after the scan and rechecks the tip. Each `spends` entry identifies the target (`payer`, `provider` or `funding`), spending transaction ID and depth. Zero depth means the spender was in the local mempool. Roux excludes the original funding transaction. The status remains `reorged` even when the monitor identifies a conflict.
 
-The rescan permits up to **288 blocks per branch** to bound local RPC work. This limit has no finality meaning. Missing data, inconsistent ancestry, a changed tip or mempool spender, or either branch exceeding the limit makes the review fail without partial results. A lookup with no displaced observation can miss older spends. Keep the original records and reservation in either case. An empty result cannot establish that a retry is safe.
+The single-call lookup permits up to **288 blocks per branch** to bound local RPC work. This limit has no finality meaning. Missing data, inconsistent ancestry, a changed tip or mempool spender, or either branch exceeding the limit makes the review fail without partial results. A lookup with no displaced observation can miss older spends. Keep the original records and reservation in either case. An empty result cannot establish that a retry is safe.
 
 The two conflict tests use the isolated miner to include a competing transaction spending one fixture coin back to the same wallet. They disconnect that block, mine an empty branch and observe the conflict in the mempool. The miner then includes the original signed funding transaction for six confirmations and disconnects those blocks as well. The saved observations detect both forks. Each run counts one funding signature request, one submission and no explicit unlock through Roux. Attempts with the same request ID and with a new ID for the reserved coin both fail.
+
+## Resume a long replacement scan
+
+The ordinary `getLndRegtestRecoveryStatus` remains read-only. If it cannot cover the replacement branch in one review, call `resumeLndRegtestRecoveryScan` from `roux/lnd` explicitly. It requires the signed funding attempt, a displaced local observation and a missing funding output. Use the original ledger and a **separate private progress file**. Do not replace a retained checkpoint with a newer observation.
+
+```ts
+import { FileStorage } from 'roux';
+import { resumeLndRegtestRecoveryScan } from 'roux/lnd';
+
+const progress = new FileStorage(progressPath);
+const result = await resumeLndRegtestRecoveryScan(
+    core, lnd, ledger, requestId, progress, originalObservation
+);
+if (result.state === 'scanning') {
+    // Schedule another call with the same arguments, even after restart.
+    console.log(result.phase, result.cursorHeight, result.restarted);
+} else {
+    // The original observation is displaced. Review evidence locally.
+    console.log(result.state, result.spends);
+}
+```
+
+The last argument can be omitted when the ledger already contains the original checkpoint. Keep the original observation separately if using the optional argument. Each call checks both nodes, then processes at most 96 old headers or active blocks in total. During `headers` the cursor moves down toward the common ancestor. During `blocks` it moves up toward the active tip. Pending results have no spend list. A completed comparison reports `reorged` and the final spend evidence. It never authorizes a retry, unlock, signature or broadcast.
+
+The [scanner](../src/direct-funding/lnd-rescan.ts) binds progress to the request, original block and exact outpoints. Only confirmed matches persist. Each batch checks the relevant mempool spenders before and after the walk and the tip before and after the conditional write. FileStorage serializes that write across processes. A competing writer can cause a conflict. Reopen the same files and review again. If a crash loses the progress file, the scan starts over from the original observation. A corrupted record, missing block, inconsistent parent or failed write stops review.
+
+When the tip grows, the saved tip must still be active. Before continuing the active branch, Roux verifies the saved ancestor and cursor. If the saved tip left the active chain, Roux drops the prior matches and starts from the original block. A pending result then reports `restarted: true` for that call. A progress file is a private cache. Its checksum detects accidental corruption and cannot authenticate an untrusted backup or replace the original ledger.
 
 ## How the late recovery test works
 
@@ -314,7 +341,7 @@ The experiment flushes confirmed chain state and reuses the original data direct
 
 ## When the chain changes while the owner is offline
 
-Run the [ten paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
+Run the [thirteen paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
 
 ```sh
 npx mocha --exit tests/unit/lnd-chain.test.ts tests/unit/lnd-exit-outage.test.ts
@@ -336,12 +363,29 @@ The second miner syncs over loopback, then disconnects. The controller waits for
 | `fork-deep-early` | The peer's initial commitment confirms one block earlier, replacing the recovery decision too. | Check the later saved close as well as the decision. Identify the spend at depth 26. |
 | `fork-deep-payout` | The identical signed payout moves three blocks later. | Refuse the displaced payout at depth 22 even though the wallet recognizes the coin. |
 
-Use `--grep fork-deep-` to select just the last five cases. Each starts with 24 confirmations of the original transaction. The two input cases compare a plain lookup with a review using the original local observation. The plain lookup misses the spend. The review must report the exact input, transaction ID and depth with state `reorged`.
+Use `--grep fork-deep-` to select the five cases with 24 original confirmations. Each starts with 24 confirmations of the original transaction. The two input cases compare a plain lookup with a review using the original local observation. The plain lookup misses the spend. The review must report the exact input, transaction ID and depth with state `reorged`.
 
 The [owner](../tests/wire/lnd-scb/exit-chain.ts) checks the original decision block, then the recorded close and payout blocks before advancing. At the first displaced block, it checks the inputs of that record and all later saved transactions together. A matching spend at a different height is evidence for the refusal. Even a complete rescan cannot update the saved decision.
 
 In each changed history, a fresh owner must refuse twice, including after another block. The controller compares the journal and wallet reservations byte for byte and counts every signature and publication request. The competing transaction ID must match the one mined. Even when a wallet recognizes the original payout again, the saved block still needs review. No test rewrites the old block hash or clears the reservation.
 
+## Crash tests beyond 288 blocks
+
+Use `--grep fork-resume-` on the paired recovery suite or run these checks from Roux after setup.
+
+```sh
+npx mocha --exit tests/unit/lnd-rescan.test.ts
+ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts --grep fork-resume-
+```
+
+Each [restart test](../tests/wire/lnd-scb/exit-rescan.ts) starts with 306 confirmations. While the owner, Bitcoin Core and LND are down, the isolated miner replaces 306 blocks with 307. The ordinary review must reject the incomplete history. Fresh owner processes then use a separate scan file. The controller interrupts progress writes before and after commit and checks the original journal, wallet reservations and wallet calls after each attempt.
+
+| Case | What to check |
+| --- | --- |
+| `fork-resume-provider` | The chain grows by one block during the header walk. Continue from the saved position. Independently run the public monitor in seven batches. Report the provider conflict at depth 304 only after scanning all 308 replacement blocks. |
+| `fork-resume-peer` | A competing close appears in the first batch. While the owner is stopped the miner replaces the branch again. Discard the former match and reject the displaced close even though the original signed bytes return. |
+| `fork-resume-payout` | The identical sweep moves three blocks later. Interrupt the last batch on either side of its write. A fresh owner must reject the changed payout block even when the wallet sees the original coin. |
+
 ## Remaining limits
 
-Regtest only. The experiment relies on trusted local nodes, an intact LND database and a shared funding ledger. The recovery races also require one shared wallet reservation file. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The fork tests use a second isolated miner. They do not model public mining competition, live relay policy, extended outages, publication by independent relays, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.
+Regtest only. The experiment relies on trusted local nodes, an intact LND database and a shared funding ledger. The recovery races also require one shared wallet reservation file. It cannot guarantee an active link, eventual confirmation or recovery after data loss. The fork tests use a second isolated miner. They do not model public mining competition, live relay policy, unbounded outages, publication by independent relays, a channel that has updated, wallet replacement during an attempt, ledger rollback, host failure or safe release of a reserved coin. A third-party payer with only a node URI still lacks the owner's authenticated local view.

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { closeSync, openSync } from 'node:fs';
 import { Transaction } from 'bitcoinjs-lib';
-import { FileStorage } from '../../../src/storage';
+import { FileStorage, IWalletChange } from '../../../src/storage';
 import {
 	listLndRegtestFundingAttempts,
 	loadLndRegtestCheckpoint
@@ -25,6 +25,7 @@ export interface IJob {
 	walletFile: string;
 	raceAt?: Stage;
 	coordinated?: boolean;
+	rescan: boolean;
 	lnd: Session['lnd'];
 	archive?: string;
 	destination?: string;
@@ -47,6 +48,7 @@ async function run({
 	walletFile,
 	raceAt,
 	coordinated,
+	rescan,
 	lnd,
 	archive,
 	destination: approvedDestination,
@@ -80,7 +82,18 @@ async function run({
 			checkpoint?.state === 'canceled-unconfirmed',
 			'Missing original checkpoint'
 		);
-	const session = { core: { rpc: call }, lnd, terms };
+	// Only this separate progress file participates in scan crash tests.
+	class Progress extends FileStorage {
+		commitWalletData(changes: readonly IWalletChange[]): void {
+			if (interrupt === 'scan-before') process.kill(process.pid, 'SIGKILL');
+			super.commitWalletData(changes);
+			if (interrupt === 'scan-after') process.kill(process.pid, 'SIGKILL');
+		}
+	}
+	const scan = rescan
+		? { store: new Progress(file + '.scan'), requestId }
+		: undefined;
+	const session = { core: { rpc: call }, lnd, terms, scan };
 	// The owner only receives a new payout address at the first review.
 	// Restarts discover it locally and match the independent wallet record.
 	const { anchor, destination } = begin

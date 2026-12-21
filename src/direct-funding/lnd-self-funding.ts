@@ -9,10 +9,13 @@ import {
 } from 'bitcoinjs-lib';
 import {
 	findFundingSpends,
+	fundingPoints,
+	fundingSpenders,
 	ILndFundingSpend,
 	ILndFundingCheckpoint,
 	stillOnChain
 } from './lnd-chain';
+import { ILndRegtestScanPending, resumeOutpointScan } from './lnd-rescan';
 import {
 	captureRecovery,
 	FundingRecoveryState,
@@ -22,6 +25,7 @@ import {
 } from './lnd-recovery';
 import {
 	assertUnused,
+	hasFundingJournal,
 	IFundingAttempt,
 	loadAttempt,
 	loadLndRegtestCheckpoint,
@@ -247,6 +251,44 @@ export async function getLndRegtestRecoveryStatus(
 	requestId: string,
 	checkpoint?: ILndRegtestRecoveryStatus
 ): Promise<ILndRegtestRecoveryStatus> {
+	const result = await reviewRecovery(
+		core,
+		lnd,
+		storage,
+		requestId,
+		checkpoint
+	);
+	if (result.state === 'scanning') throw new Error('Unexpected scan progress');
+	return result;
+}
+
+/** Explicitly persist one batch in a separate local scan store. Supply the
+ * same original observation on every call. No partial spend list is returned. */
+export async function resumeLndRegtestRecoveryScan(
+	core: Core,
+	lnd: ILndRegtestFunding['lnd'],
+	storage: IWalletDataStorage,
+	requestId: string,
+	progress: IWalletDataStorage,
+	checkpoint?: ILndRegtestRecoveryStatus
+): Promise<ILndRegtestRecoveryStatus | ILndRegtestScanPending> {
+	if (
+		!progress ||
+		progress === storage ||
+		hasFundingJournal(progress, requestId)
+	)
+		throw new Error('Separate rescan storage required');
+	return reviewRecovery(core, lnd, storage, requestId, checkpoint, progress);
+}
+
+async function reviewRecovery(
+	core: Core,
+	lnd: ILndRegtestFunding['lnd'],
+	storage: IWalletDataStorage,
+	requestId: string,
+	checkpoint?: ILndRegtestRecoveryStatus,
+	progress?: IWalletDataStorage
+): Promise<ILndRegtestRecoveryStatus | ILndRegtestScanPending> {
 	const attempt = loadAttempt(storage, requestId);
 	const { terms, recovery, txid } = attempt;
 	check(recovery, 'No saved LND recovery record');
@@ -276,16 +318,39 @@ export async function getLndRegtestRecoveryStatus(
 		prior && !(await stillOnChain(core, prior, requestId, txid, height))
 			? { height: prior.height, hash: prior.tip }
 			: undefined;
-	const spends =
-		status.output === 'unknown' && attempt.hex && attempt.state !== 'reserved'
-			? await findFundingSpends(
-					core,
-					decode(attempt.hex),
-					height,
-					tip,
-					displaced
-			  )
-			: [];
+	let spends: ILndFundingSpend[] = [];
+	if (progress) {
+		check(
+			displaced &&
+				status.output === 'unknown' &&
+				attempt.hex &&
+				attempt.state !== 'reserved',
+			'Rescan requires a displaced observation and missing funding output'
+		);
+		const funding = decode(attempt.hex);
+		const scan = await resumeOutpointScan(
+			core,
+			progress,
+			requestId,
+			fundingPoints(funding),
+			displaced,
+			{ height, hash: tip }
+		);
+		if (!Array.isArray(scan)) return scan;
+		spends = fundingSpenders(funding, scan);
+	} else if (
+		status.output === 'unknown' &&
+		attempt.hex &&
+		attempt.state !== 'reserved'
+	) {
+		spends = await findFundingSpends(
+			core,
+			decode(attempt.hex),
+			height,
+			tip,
+			displaced
+		);
+	}
 	let state = view.state;
 	if (spends.length) {
 		const spent = spends.some((s) => s.target === 'funding');

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import {
+	getLndRegtestScanSources,
+	LndRegtestScanSources,
 	requestLndRegtestScanBlock,
 	ILndRegtestScanPending
 } from '../../src/lnd';
@@ -29,7 +31,11 @@ function fixture(): {
 		block: unknown;
 		reply: unknown;
 		requests: unknown[][];
+		peers: { id: number; version: number }[];
+		moveOn?: string;
+		inspections: number;
 	};
+	sources: (ids: readonly number[]) => Promise<LndRegtestScanSources>;
 	request: (input?: ILndRegtestScanPending, peer?: number) => Promise<string>;
 } {
 	const state = {
@@ -40,10 +46,21 @@ function fixture(): {
 		syncing: false,
 		block: new BitcoinCoreRpcError('getblock', -1, message) as unknown,
 		reply: {} as unknown,
-		requests: [] as unknown[][]
+		requests: [] as unknown[][],
+		peers: [
+			{ id: 4, version: 70016 },
+			{ id: 8, version: 70016 },
+			{ id: 6, version: 0 }
+		],
+		moveOn: undefined as string | undefined,
+		inspections: 0
 	};
 	const rpc = async <T>(method: string, params: unknown[] = []): Promise<T> => {
+		if (method === state.moveOn) state.best = hash;
 		switch (method) {
+			case 'getpeerinfo':
+				state.inspections++;
+				return state.peers as T;
 			case 'getblockchaininfo':
 				return {
 					chain: state.chain,
@@ -71,12 +88,73 @@ function fixture(): {
 	};
 	return {
 		state,
+		sources: (ids) => getLndRegtestScanSources({ rpc }, scan, ids),
 		request: (input = scan, peer = 0) =>
 			requestLndRegtestScanBlock({ rpc }, input, peer)
 	};
 }
 
 describe('Requesting an unavailable stock LND scan block', () => {
+	it('shows only selected connected IDs without selecting or requesting a peer', async () => {
+		const { state, sources } = fixture();
+		const ids = [8, 0, 6, 4, 8];
+		const check = sources(ids);
+		ids.length = 0;
+		assert.deepEqual(await check, { state: 'connected', peerIds: [8, 4] });
+		assert.deepEqual(await sources([8, 99]), {
+			state: 'connected',
+			peerIds: [8]
+		});
+		assert.deepEqual(await sources([6, 10]), { state: 'disconnected' });
+		assert.deepEqual(await sources([]), { state: 'disconnected' });
+		assert.deepEqual(state.requests, []);
+	});
+	it('reports a total disconnect and requires a fresh selection for a returning peer', async () => {
+		const { state, sources } = fixture();
+		state.peers = [];
+		assert.deepEqual(await sources([4, 8]), { state: 'disconnected' });
+		state.peers = [{ id: 22, version: 70016 }];
+		assert.deepEqual(await sources([4, 8]), { state: 'disconnected' });
+		assert.deepEqual(await sources([22]), {
+			state: 'connected',
+			peerIds: [22]
+		});
+		assert.deepEqual(state.requests, []);
+	});
+	it('recognizes a late local delivery without connecting to a source', async () => {
+		const { state, sources } = fixture();
+		state.peers = [];
+		state.block = missingBlock;
+		assert.deepEqual(await sources([4]), { state: 'available' });
+		assert.equal(state.inspections, 0);
+		assert.deepEqual(state.requests, []);
+	});
+	it('rejects a changed tip while inspecting peers or reading an available block', async () => {
+		for (const method of ['getpeerinfo', 'getblock']) {
+			const { state, sources } = fixture();
+			if (method === 'getblock') state.block = missingBlock;
+			state.moveOn = method;
+			await assert.rejects(sources([4]), /Changed restoration tip/);
+			assert.deepEqual(state.requests, []);
+		}
+	});
+	it('rejects a scheduled transfer on a stale tip without repeating it', async () => {
+		const { state, request } = fixture();
+		state.moveOn = 'getblockfrompeer';
+		await assert.rejects(request(), /Changed restoration tip/);
+		assert.deepEqual(state.requests, [[hash, 0]]);
+	});
+	it('fails closed on invalid IDs, malformed peer data and unrelated RPC failures', async () => {
+		const { state, sources } = fixture();
+		for (const id of [-1, 1.1, Infinity])
+			await assert.rejects(sources([id]), /local peer IDs/);
+		assert.equal(state.inspections, 0);
+		state.peers = [{ id: 1, version: -1 }];
+		await assert.rejects(sources([1]), /Invalid history peer/);
+		state.block = new Error('Node unavailable');
+		await assert.rejects(sources([1]), /Node unavailable/);
+		assert.deepEqual(state.requests, []);
+	});
 	it('requests one exact hash from the chosen peer and rechecks local availability', async () => {
 		const { state, request } = fixture();
 		assert.equal(await request(), 'requested');

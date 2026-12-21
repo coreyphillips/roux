@@ -13,10 +13,17 @@ import {
 } from '../../../src/lnd';
 import type { Session } from './session';
 import { exitProcess, IFixture } from './exit-process';
+import {
+	connectedPair,
+	checkDisconnected,
+	interruptTransfer
+} from './exit-history-switch';
 
 export const prunedCases = [
 	'fork-prune-provider',
-	'fork-prune-payout'
+	'fork-prune-payout',
+	'fork-prune-switch-provider',
+	'fork-prune-switch-payout'
 ] as const;
 
 // The paired fixture uses bitcoin-cli. Reproduce the SDK's JSON-RPC error
@@ -56,12 +63,13 @@ export async function exercisePrunedScan(
 	const source = fixture.history;
 	assert(source);
 	const core = client(session.core);
-	const provider = mode === 'fork-prune-provider';
+	const provider = mode.endsWith('-provider');
+	const switching = mode.startsWith('fork-prune-switch-');
 	assert.equal(!!prior, provider);
 	const first = (await core.rpc<number>('getblockcount')) - 306;
-	const at = first + (provider ? 4 : 3);
+	let at = first + (provider ? (switching ? 280 : 4) : 3);
 	const hashAt = (h: number): Promise<string> => core.rpc('getblockhash', [h]);
-	const { tx } = await core.rpc<{ tx: string[] }>('getblock', [
+	let { tx } = await core.rpc<{ tx: string[] }>('getblock', [
 		await hashAt(at),
 		1
 	]);
@@ -77,10 +85,18 @@ export async function exercisePrunedScan(
 		assert.equal(values.length, 1);
 		return JSON.parse(values[0]).data;
 	};
-	const run = (stop?: string): ReturnType<typeof exitProcess> =>
-		exitProcess(file, { ...session, core }, fixture, effects, stop, false, {
-			rescan: true
-		});
+	const run = (stop?: string, reader = core): ReturnType<typeof exitProcess> =>
+		exitProcess(
+			file,
+			{ ...session, core: reader },
+			fixture,
+			effects,
+			stop,
+			false,
+			{
+				rescan: true
+			}
+		);
 	const review = async (): Promise<
 		ILndRegtestRecoveryStatus | ILndRegtestScanPending
 	> => {
@@ -113,7 +129,8 @@ export async function exercisePrunedScan(
 		pruneheight: number;
 	}>('getblockchaininfo');
 	assert(info.pruned && info.pruneheight > first + 8);
-	const tip = info.blocks;
+	let tip = info.blocks;
+	let activeTip = info.bestblockhash;
 	assert.equal(tip, first + 606);
 	await assert.rejects(
 		exitProcess(file, session, fixture, effects),
@@ -139,7 +156,7 @@ export async function exercisePrunedScan(
 			phase: 'blocks',
 			cursorHeight: height - 1,
 			height: tip,
-			tip: info.bestblockhash,
+			tip: activeTip,
 			restarted: false,
 			missingBlock: block
 		};
@@ -164,14 +181,18 @@ export async function exercisePrunedScan(
 	const gap = await missing(first);
 	const initial = readFileSync(path);
 	let peer = await source.connect();
-	const fetch = async (h: number): Promise<void> => {
+	const fetch = async (h: number, id = peer): Promise<void> => {
 		const hash = await hashAt(h);
 		if (await available(hash)) return;
-		await core.rpc('getblockfrompeer', [hash, peer]);
+		await core.rpc('getblockfrompeer', [hash, id]);
 		await wait(hash);
 	};
-	// A later match, even the exact transaction, cannot bridge the gap.
-	await fetch(at);
+	// Later blocks cannot bridge the gap. Check both independent sources.
+	if (switching) {
+		const ids = await connectedPair(core, gap);
+		await fetch(first + 3, ids[0]);
+		await fetch(first + 4, ids[1]);
+	} else await fetch(at);
 	await source.disconnect();
 	await assert.rejects(
 		requestLndRegtestScanBlock(core, gap, peer),
@@ -187,30 +208,79 @@ export async function exercisePrunedScan(
 	assert.equal(await run('scan-before'), 'killed');
 	assert.deepEqual(readFileSync(path), initial);
 	assert.equal(await run('scan-after'), 'killed');
-	assert.equal(current().hits[0].txid, tx[1]);
+	if (switching && provider) assert.deepEqual(current().hits, []);
+	else assert.equal(current().hits[0].txid, tx[1]);
 	const next = await missing(first + 7);
 	const partial = readFileSync(path);
-	assert.equal(await requestLndRegtestScanBlock(core, next, peer), 'requested');
-	await wait(await hashAt(first + 7));
-	await source.disconnect();
-	await source.restart();
-	assert.deepEqual(readFileSync(path), partial);
-	unchanged();
-	const survived = await available(await hashAt(first + 7));
-	if (!provider) assert(survived, 'Expected flushed block after restart');
-	const resume = first + (survived ? 8 : 7);
-	const interrupted = await missing(resume);
-	assert.equal(current().hits[0].txid, tx[1]);
-	console.log({
-		mode,
-		first,
-		at,
-		tip,
-		pruneHeight: info.pruneheight,
-		survived,
-		resume
-	});
+	let resume: number;
+	let interrupted: ILndRegtestScanPending;
+	if (switching) {
+		const ids = await interruptTransfer(
+			core,
+			fixture,
+			next,
+			wait,
+			provider
+				? undefined
+				: (reader): ReturnType<typeof run> => run(undefined, reader)
+		);
+		assert.deepEqual(readFileSync(path), partial);
+		unchanged();
+		tip = await core.rpc('getblockcount');
+		assert.equal(tip, first + 607);
+		activeTip = await hashAt(tip);
+		assert.notEqual(activeTip, info.bestblockhash);
+		if (prior) {
+			const old = tx[1];
+			at += 3;
+			({ tx } = await core.rpc<{ tx: string[] }>('getblock', [
+				await hashAt(at),
+				1
+			]));
+			assert.equal(tx.length, 2);
+			assert.notEqual(tx[1], old);
+			await assert.rejects(run(), /Scan pending headers .* restarted/);
+			for (let i = 0; i < 3; i++) {
+				if (i) await assert.rejects(run(), /Scan pending headers .* saved/);
+				const status = await review();
+				assert(status.state === 'scanning' && status.phase === 'headers');
+				assert.equal(status.restarted, i === 0);
+			}
+		}
+		resume = first + 8;
+		interrupted = await missing(resume);
+		const offline = readFileSync(path);
+		await checkDisconnected(core, interrupted, ids);
+		await missing(resume);
+		assert.deepEqual(readFileSync(path), offline);
+		console.log({ mode, sources: ids.length, connected: 0, resume, tip });
+	} else {
+		assert.equal(
+			await requestLndRegtestScanBlock(core, next, peer),
+			'requested'
+		);
+		await wait(await hashAt(first + 7));
+		await source.disconnect();
+		await source.restart();
+		assert.deepEqual(readFileSync(path), partial);
+		unchanged();
+		const survived = await available(await hashAt(first + 7));
+		if (!provider) assert(survived, 'Expected flushed block after restart');
+		resume = first + (survived ? 8 : 7);
+		interrupted = await missing(resume);
+		assert.equal(current().hits[0].txid, tx[1]);
+		console.log({
+			mode,
+			first,
+			at,
+			tip,
+			pruneHeight: info.pruneheight,
+			survived,
+			resume
+		});
+	}
 	peer = await source.connect();
+	if (switching) assert.equal(await core.rpc('getconnectioncount'), 1);
 	assert.equal(
 		await requestLndRegtestScanBlock(core, interrupted, peer),
 		'requested'

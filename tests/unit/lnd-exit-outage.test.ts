@@ -96,24 +96,43 @@ describe('Recovery blocks replaced during a joint outage', () => {
 		id: string,
 		coin = prevout,
 		hash = active,
-		best = tip.hash
+		best = tip.hash,
+		spendHeight = pin.height
 	): Parameters<typeof checkRecoveryBlock>[0] {
+		const blockId = (height: number): string => {
+			if (height === pin.height) return active;
+			if (height === tip.height) return tip.hash;
+			return height.toString(16).padStart(64, '0');
+		};
+		// The old and new branches share the block just before the pin.
+		let height = tip.height;
 		return {
 			rpc: async <T>(method: string, params?: unknown[]): Promise<T> => {
 				switch (method) {
 					case 'getblockhash':
-						assert.deepEqual(params, [pin.height]);
-						return active as T;
-					case 'getblock':
-						assert.deepEqual(params, [active, 2]);
+						return blockId(Number(params?.[0])) as T;
+					case 'getblockheader':
+						assert.deepEqual(params, [pin.hash]);
+						return { ...pin, previousblockhash: blockId(pin.height - 1) } as T;
+					case 'gettxspendingprevout':
+						assert.deepEqual(params, [[prevout]]);
+						return [prevout] as T;
+					case 'getblock': {
+						const current = height--;
+						assert.deepEqual(params, [blockId(current), 2]);
 						return {
-							height: pin.height,
-							hash,
-							tx: [
-								{ txid: tip.hash, vin: [{}] },
-								{ txid: id, vin: [coin] }
-							]
+							height: current,
+							hash: current === pin.height ? hash : blockId(current),
+							previousblockhash: blockId(current - 1),
+							tx:
+								current === spendHeight
+									? [
+											{ txid: tip.hash, vin: [{}] },
+											{ txid: id, vin: [coin] }
+									  ]
+									: []
 						} as T;
+					}
 					case 'getbestblockhash':
 						return best as T;
 					default:
@@ -143,8 +162,21 @@ describe('Recovery blocks replaced during a joint outage', () => {
 		for (const saved of [close, payout])
 			await assert.rejects(
 				checkRecoveryBlock(replacement(competitor), tip, saved),
-				{ message: 'Competing ' + saved.role + ' spend ' + competitor }
+				{
+					message:
+						'Competing ' + saved.role + ' spend at 2299 depth 2 ' + competitor
+				}
 			);
+	});
+	it('identifies a later spend of the delayed payout coin', async () => {
+		await assert.rejects(
+			checkRecoveryBlock(
+				replacement(competitor, prevout, active, tip.hash, tip.height),
+				tip,
+				payout
+			),
+			{ message: 'Competing payout spend at 2300 depth 1 ' + competitor }
+		);
 	});
 	it('distinguishes an unrelated prevout from a competing spend', async () => {
 		for (const coin of [
@@ -159,11 +191,15 @@ describe('Recovery blocks replaced during a joint outage', () => {
 	it('refuses a shorter chain, inconsistent replacement or changing tip', async () => {
 		await assert.rejects(
 			checkRecoveryBlock(
-				replacement(competitor),
+				{
+					rpc: async () => {
+						throw new Error('Old header unavailable');
+					}
+				},
 				{ ...tip, height: pin.height - 1 },
 				payout
 			),
-			/Displaced payout/
+			/Old header unavailable/
 		);
 		await assert.rejects(
 			checkRecoveryBlock(
@@ -171,7 +207,7 @@ describe('Recovery blocks replaced during a joint outage', () => {
 				tip,
 				close
 			),
-			/Inconsistent replacement/
+			/Inconsistent funding block/
 		);
 		await assert.rejects(
 			checkRecoveryBlock(

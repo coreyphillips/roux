@@ -1,6 +1,12 @@
 /** Stop the disposable owner and nodes together. The provider stays offline. */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { FileStorage } from '../../../src/storage';
+import {
+	getLndRegtestRecoveryStatus,
+	ILndRegtestRecoveryStatus,
+	listLndRegtestFundingAttempts
+} from '../../../src/lnd';
 import type { Session } from './session';
 import { exitProcess, IFixture } from './exit-process';
 
@@ -9,7 +15,12 @@ export const forks = [
 	'fork-payout',
 	'fork-peer',
 	'fork-input',
-	'fork-extend'
+	'fork-extend',
+	'fork-deep-provider',
+	'fork-deep-payer',
+	'fork-deep-peer',
+	'fork-deep-early',
+	'fork-deep-payout'
 ] as const;
 export const outages = [
 	...forks,
@@ -84,10 +95,34 @@ export async function exerciseOutages(
 	};
 
 	if (mode.startsWith('fork-')) {
-		const input = mode === 'fork-input';
-		const payout = mode === 'fork-payout';
-		if (input) await cut('reviewed');
-		else {
+		const deep = mode.startsWith('fork-deep-');
+		const input =
+			mode === 'fork-input' ||
+			mode === 'fork-deep-payer' ||
+			mode === 'fork-deep-provider';
+		const payout = mode === 'fork-payout' || mode === 'fork-deep-payout';
+		const status = (
+			prior?: ILndRegtestRecoveryStatus
+		): Promise<ILndRegtestRecoveryStatus> => {
+			const storage = new FileStorage(file);
+			const [attempt] = listLndRegtestFundingAttempts(storage);
+			return getLndRegtestRecoveryStatus(
+				session.core,
+				session.lnd,
+				storage,
+				attempt.requestId,
+				prior
+			);
+		};
+		let prior: ILndRegtestRecoveryStatus | undefined;
+		if (input) {
+			if (deep) {
+				await fixture.mine(18);
+				prior = await status();
+				assert.equal(prior.confirmations, 24);
+			}
+			await cut('reviewed');
+		} else {
 			assert.equal(
 				await exitProcess(file, session, fixture, effects, undefined, true),
 				'close-mempool'
@@ -100,6 +135,7 @@ export async function exerciseOutages(
 				assert.equal(await run(), 'sweep-mempool');
 				await fixture.mine(1);
 			}
+			if (deep) await fixture.mine(23);
 			await cut(payout ? 'complete' : 'waiting');
 		}
 		const calls = ['signPsbt', 'signPsbt', 'publish'];
@@ -117,28 +153,73 @@ export async function exerciseOutages(
 			input ? [] : payout ? [...calls, 'publish'] : calls
 		);
 		const unchanged = snapshot();
-		let reason: RegExp;
-		if (input || mode === 'fork-peer') {
-			// Independently match the owner's reported txid to the only
-			// non-coinbase transaction on the miner's replacement block.
+		// Derive the expected block independently of the miner. Never send
+		// its height or the competitor's transaction ID to the owner.
+		const expectedDepth: Partial<Record<Mode, number>> = {
+			'fork-peer': 2,
+			'fork-input': 7,
+			'fork-deep-provider': 21,
+			'fork-deep-payer': 27,
+			'fork-deep-peer': 20,
+			'fork-deep-early': 26
+		};
+		const depth = expectedDepth[mode];
+		if (depth) {
 			const best = await session.core.rpc<number>('getblockcount');
-			const hash = await session.core.rpc<string>('getblockhash', [
-				best - (input ? 6 : 1)
-			]);
+			const height = best - depth + 1;
+			const hash = await session.core.rpc<string>('getblockhash', [height]);
 			const { tx } = await session.core.rpc<{ tx: string[] }>('getblock', [
 				hash,
 				1
 			]);
 			assert.equal(tx.length, 2);
 			assert(/^[0-9a-f]{64}$/.test(tx[1]));
-			const subject = input ? 'provider input' : 'close spend';
-			reason = new RegExp('Competing ' + subject + ' ' + tx[1] + '$');
-		} else reason = payout ? /Displaced payout block/ : /Displaced close block/;
-		await assert.rejects(run(), reason);
-		unchanged();
-		await fixture.mine(1);
-		await assert.rejects(run(), reason);
-		unchanged();
+			const target = mode === 'fork-deep-payer' ? 'payer' : 'provider';
+			const subject = input ? target + ' input' : 'close spend';
+			for (const confirmations of [depth, depth + 1]) {
+				if (confirmations > depth) await fixture.mine(1);
+				if (prior) {
+					// With no saved observation the ordinary twelve-block
+					// lookup cannot see this transaction.
+					assert.deepEqual((await status()).spends, []);
+					const review = await status(prior);
+					assert.equal(review.state, 'reorged');
+					assert.deepEqual(review.spends, [
+						{ target, txid: tx[1], confirmations }
+					]);
+				}
+				const message =
+					'Competing ' +
+					subject +
+					' at ' +
+					height +
+					' depth ' +
+					confirmations +
+					' ' +
+					tx[1];
+				await assert.rejects(run(), { message });
+				unchanged();
+			}
+			if (mode === 'fork-deep-provider') {
+				// The replacement branch now has 26 blocks. Cross the
+				// rescan limit without changing the original observation.
+				await fixture.mine(200);
+				await fixture.mine(63);
+				await assert.rejects(status(prior), /Incomplete recovery history/);
+				await assert.rejects(run(), /Incomplete recovery history/);
+				unchanged();
+				console.log({ mode, replacementBlocks: 289, result: 'blocked' });
+			}
+		} else {
+			const reason = payout
+				? /Displaced payout block/
+				: /Displaced close block/;
+			await assert.rejects(run(), reason);
+			unchanged();
+			await fixture.mine(1);
+			await assert.rejects(run(), reason);
+			unchanged();
+		}
 		return;
 	}
 

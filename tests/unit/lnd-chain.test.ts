@@ -27,7 +27,7 @@ interface IBlock {
 	previousblockhash: string;
 	tx: { txid: string; vin: IRow[] }[];
 }
-function chain(): {
+function recentChain(): {
 	blocks: IBlock[];
 	polls: IRow[][];
 	read: () => ReturnType<typeof findFundingSpends>;
@@ -103,7 +103,7 @@ describe('Funding history on the local chain', () => {
 			);
 	});
 	it('reports exact prevouts for both contributors and ignores other outputs of the same transaction', async () => {
-		const { blocks, polls, read } = chain();
+		const { blocks, polls, read } = recentChain();
 		for (const rows of polls) rows[0].spendingtxid = id(201);
 		blocks[1].tx.push({ txid: id(202), vin: [{ ...payer, vout: 0 }] });
 		blocks[11].tx.push({ txid: id(203), vin: [provider] });
@@ -113,7 +113,7 @@ describe('Funding history on the local chain', () => {
 		]);
 	});
 	it('separates a spend of the funding output from the original funding inputs', async () => {
-		const { blocks, read } = chain();
+		const { blocks, read } = recentChain();
 		blocks[3].tx.push({ txid, vin: [payer, provider] });
 		blocks[0].tx.push({ txid: id(204), vin: [output] });
 		assert.deepEqual(await read(), [
@@ -121,26 +121,152 @@ describe('Funding history on the local chain', () => {
 		]);
 	});
 	it('does not infer conflict from missing evidence or a spend beyond the scan window', async () => {
-		const { blocks, read } = chain();
+		const { blocks, read } = recentChain();
 		blocks[12].tx.push({ txid: id(203), vin: [payer] });
 		assert.deepEqual(await read(), []);
 	});
 	it('rejects mismatched rows, stale ancestry and changes during the mempool scan', async () => {
-		const reordered = chain();
+		const reordered = recentChain();
 		reordered.polls[0].reverse();
 		await assert.rejects(reordered.read(), /prevouts/);
-		const stale = chain();
+		const stale = recentChain();
 		stale.blocks[2].height++;
 		await assert.rejects(stale.read(), /block/);
-		const changed = chain();
+		const changed = recentChain();
 		changed.polls[1][1].spendingtxid = id(205);
 		await assert.rejects(changed.read(), /changed/);
-		const malformed = chain();
+		const malformed = recentChain();
 		malformed.polls[0][0].spendingtxid = 'invalid';
 		await assert.rejects(malformed.read(), /hash/);
-		const duplicated = chain();
+		const duplicated = recentChain();
 		duplicated.polls[0][0].spendingtxid = id(201);
 		duplicated.blocks[0].tx.push({ txid: id(202), vin: [payer] });
 		await assert.rejects(duplicated.read(), /Inconsistent/);
+	});
+});
+
+// The old observation and current tip have independent heights. Only the
+// original headers survive. The competing transaction is on the active chain.
+function replacementChain(
+	activeLength = 25,
+	oldLength = 24
+): {
+	read: () => ReturnType<typeof findFundingSpends>;
+	blocks: IBlock[];
+	headers: Omit<IBlock, 'tx'>[];
+	polls: IRow[][];
+} {
+	const base = 300;
+	const tip = base + activeLength;
+	const saved = base + oldLength;
+	const oldHash = (h: number): string => id(h === base ? base : h + 1000);
+	const headers = Array.from({ length: oldLength }, (_, n) => ({
+		height: saved - n,
+		hash: oldHash(saved - n),
+		previousblockhash: oldHash(saved - n - 1)
+	}));
+	const blocks: IBlock[] = Array.from(
+		{ length: Math.max(12, activeLength) },
+		(_, n) => ({
+			height: tip - n,
+			hash: id(tip - n),
+			previousblockhash: id(tip - n - 1),
+			tx: []
+		})
+	);
+	const polls = [0, 1].map(() =>
+		[payer, provider, output].map((r) => ({ ...r }))
+	);
+	let header = 0;
+	let active = 0;
+	let poll = 0;
+	const core = {
+		async rpc<T>(method: string, params?: unknown[]): Promise<T> {
+			switch (method) {
+				case 'getblockhash':
+					assert(Number(params?.[0]) <= tip);
+					return id(Number(params?.[0])) as T;
+				case 'getblockheader':
+					assert.deepEqual(params, [oldHash(saved - header)]);
+					return headers[header++] as T;
+				case 'gettxspendingprevout':
+					assert.deepEqual(params, [[payer, provider, output]]);
+					return polls[poll++] as T;
+				case 'getblock':
+					assert.deepEqual(params, [id(tip - active), 2]);
+					if (!blocks[active]) throw new Error('Missing block body');
+					return blocks[active++] as T;
+				case 'getbestblockhash':
+					assert.equal(header, oldLength);
+					assert.equal(active, Math.max(12, activeLength));
+					assert.equal(poll, 2);
+					return id(tip) as T;
+				default:
+					throw new Error('Unexpected call ' + method);
+			}
+		}
+	};
+	return {
+		blocks,
+		headers,
+		polls,
+		read: () =>
+			findFundingSpends(core, funding, tip, id(tip), {
+				height: saved,
+				hash: oldHash(saved)
+			})
+	};
+}
+
+describe('Replacement history from a displaced funding observation', () => {
+	it('checks both exact inputs across the twelve-block boundary', async () => {
+		const { blocks, read } = replacementChain();
+		blocks[3].tx.push({ txid: id(913), vin: [{ ...provider, vout: 1 }] });
+		blocks[11].tx.push({ txid: id(914), vin: [provider] });
+		blocks[12].tx.push({ txid: id(915), vin: [payer] });
+		assert.deepEqual(await read(), [
+			{ target: 'provider', txid: id(914), confirmations: 12 },
+			{ target: 'payer', txid: id(915), confirmations: 13 }
+		]);
+	});
+	it('follows a taller saved branch and recognizes a moved funding output spend', async () => {
+		const { blocks, read } = replacementChain(17, 25);
+		blocks[16].tx.push({ txid, vin: [payer, provider] });
+		blocks[15].tx.push({ txid: id(916), vin: [output] });
+		assert.deepEqual(await read(), [
+			{ target: 'funding', txid: id(916), confirmations: 16 }
+		]);
+	});
+	it('checks the first replacement block at the limit and refuses either branch beyond it', async () => {
+		const { blocks, read } = replacementChain(288, 288);
+		blocks[287].tx.push({ txid: id(917), vin: [payer] });
+		assert.deepEqual(await read(), [
+			{ target: 'payer', txid: id(917), confirmations: 288 }
+		]);
+		for (const chain of [replacementChain(289, 24), replacementChain(24, 289)])
+			await assert.rejects(chain.read(), /Incomplete recovery history/);
+	});
+	it('rejects an inconsistent old header or a disconnected active history', async () => {
+		for (const change of [{ height: 3 }, { hash: id(301) }]) {
+			const chain = replacementChain();
+			Object.assign(chain.headers[2], change);
+			await assert.rejects(chain.read(), /Inconsistent recovery header/);
+		}
+		const broken = replacementChain();
+		broken.blocks[24].previousblockhash = id(280);
+		await assert.rejects(broken.read(), /Inconsistent common ancestor/);
+	});
+	it('discards an early hit if a deeper block is missing or the mempool changes', async () => {
+		const missing = replacementChain();
+		missing.blocks[0].tx.push({ txid: id(917), vin: [payer] });
+		missing.blocks.length = 19;
+		await assert.rejects(missing.read(), /Missing block body/);
+		const changed = replacementChain();
+		changed.blocks[19].tx.push({ txid: id(918), vin: [provider] });
+		changed.polls[1][0].spendingtxid = id(919);
+		await assert.rejects(changed.read(), /changed during review/);
+	});
+	it('keeps absent evidence unresolved after a complete walk', async () => {
+		assert.deepEqual(await replacementChain().read(), []);
 	});
 });

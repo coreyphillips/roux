@@ -272,9 +272,19 @@ export async function getLndRegtestRecoveryStatus(
 		status
 	);
 	const { height } = view;
+	const displaced =
+		prior && !(await stillOnChain(core, prior, requestId, txid, height))
+			? { height: prior.height, hash: prior.tip }
+			: undefined;
 	const spends =
 		status.output === 'unknown' && attempt.hex && attempt.state !== 'reserved'
-			? await findFundingSpends(core, decode(attempt.hex), height, tip)
+			? await findFundingSpends(
+					core,
+					decode(attempt.hex),
+					height,
+					tip,
+					displaced
+			  )
 			: [];
 	let state = view.state;
 	if (spends.length) {
@@ -287,7 +297,7 @@ export async function getLndRegtestRecoveryStatus(
 				? 'funding-spent'
 				: 'conflicting-input';
 	}
-	if (prior && !(await stillOnChain(core, prior, requestId, txid, height))) {
+	if (displaced) {
 		state = 'reorged';
 	} else if (
 		state === 'confirmed-after-cancellation' &&

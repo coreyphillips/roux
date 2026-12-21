@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { address, networks, Transaction } from 'bitcoinjs-lib';
 import type { ILndRegtestFunding } from '../../../src/lnd';
 import { openingEndpoint } from '../../../src/direct-funding/lnd-opening';
-import { findFundingSpends } from '../../../src/direct-funding/lnd-chain';
+import { findOutpointSpends } from '../../../src/direct-funding/lnd-chain';
 import { localInfo } from '../../../src/direct-funding/lnd-recovery';
 import { checkCancellation } from './archived-opening';
 import { Advance, ExitJournal, IBlock } from './exit-journal';
@@ -34,61 +34,56 @@ interface IPin {
 	block: IBlock;
 	tx: Transaction;
 }
-interface IReplacement {
-	hash: string;
-	height: number;
-	tx: Array<{ txid: string; vin: Array<{ txid?: string; vout?: number }> }>;
-}
-
-// Even the original signed bytes on another branch cannot revive a saved
-// decision. Inspect a replacement only to explain why progress is blocked.
+// A displaced journal block always stops recovery. A fork can also replace
+// later records, so check every affected input in one walk of the new branch.
 export async function checkRecoveryBlock(
 	core: Session['core'],
 	tip: IBlock,
-	{ role, block, tx }: IPin
+	pin: IPin,
+	later: readonly IPin[] = []
 ): Promise<void> {
-	const reason =
-		role === 'decision'
+	const { block } = pin;
+	if (
+		block.height <= tip.height &&
+		(await core.rpc('getblockhash', [block.height])) === block.hash
+	)
+		return;
+	const watched = [pin, ...later].flatMap(({ tx, role }) => {
+		assert.equal(tx.ins.length, role === 'decision' ? 2 : 1);
+		return tx.ins.map((input, index) => ({
+			point: {
+				txid: Buffer.from(input.hash).reverse().toString('hex'),
+				vout: input.index
+			},
+			expected: tx.getId(),
+			label:
+				role === 'decision'
+					? index === 0
+						? 'payer input'
+						: 'provider input'
+					: role + ' spend'
+		}));
+	});
+	const spends = await findOutpointSpends(
+		core,
+		watched.map((item) => item.point),
+		tip,
+		block
+	);
+	for (const { index, txid, confirmations } of spends) {
+		const { label, expected } = watched[index];
+		if (txid === expected) continue;
+		const where =
+			confirmations === 0
+				? 'in mempool'
+				: 'at ' + (tip.height - confirmations + 1) + ' depth ' + confirmations;
+		throw new Error('Competing ' + label + ' ' + where + ' ' + txid);
+	}
+	throw new Error(
+		pin.role === 'decision'
 			? 'Displaced recovery decision'
-			: 'Displaced ' + role + ' block';
-	assert(block.height <= tip.height, reason);
-	const hash = await core.rpc<string>('getblockhash', [block.height]);
-	if (hash === block.hash) return;
-	if (role === 'decision') {
-		const spends = await findFundingSpends(core, tx, tip.height, tip.hash);
-		const conflict = spends.find((item) => item.target !== 'funding');
-		assert.equal(
-			await core.rpc('getbestblockhash'),
-			tip.hash,
-			'Changed recovery tip'
-		);
-		if (conflict)
-			throw new Error(
-				'Competing ' + conflict.target + ' input ' + conflict.txid
-			);
-		throw new Error(reason);
-	}
-	const replacement = await core.rpc<IReplacement>('getblock', [hash, 2]);
-	assert(
-		replacement.hash === hash && replacement.height === block.height,
-		'Inconsistent replacement block'
+			: 'Displaced ' + pin.role + ' block'
 	);
-	assert.equal(tx.ins.length, 1);
-	const [input] = tx.ins;
-	const id = Buffer.from(input.hash).reverse().toString('hex');
-	const spender = replacement.tx.find((row) =>
-		row.vin.some((vin) => vin.txid === id && vin.vout === input.index)
-	);
-	assert.equal(
-		await core.rpc('getbestblockhash'),
-		tip.hash,
-		'Changed recovery tip'
-	);
-	if (spender && spender.txid !== tx.getId()) {
-		assert(/^[a-f0-9]{64}$/.test(spender.txid));
-		throw new Error('Competing ' + role + ' spend ' + spender.txid);
-	}
-	throw new Error(reason);
 }
 
 export async function checkTip(
@@ -109,7 +104,8 @@ export async function checkTip(
 			info.initialblockdownload === false
 	);
 	const tip = { hash: info.bestblockhash, height: info.blocks };
-	for (const pin of pins) await checkRecoveryBlock(core, tip, pin);
+	for (const [index, pin] of pins.entries())
+		await checkRecoveryBlock(core, tip, pin, pins.slice(index + 1));
 	const tips =
 		await core.rpc<{ status: string; hash: string }[]>('getchaintips');
 	assert(

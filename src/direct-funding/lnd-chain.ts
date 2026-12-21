@@ -1,4 +1,4 @@
-/** Read-only Bitcoin evidence for the two-input, single-output regtest opening. */
+/** Read-only Bitcoin evidence for stock LND funding and recovery on regtest. */
 import { Transaction } from 'bitcoinjs-lib';
 import type { BitcoinCoreChain } from '../swaps/bitcoin-core-chain';
 
@@ -54,23 +54,70 @@ function samePoint(a: Partial<IPrevout>, b: IPrevout): boolean {
 	return a.txid === b.txid && a.vout === b.vout;
 }
 
-/** Core 30 reports mempool spenders via gettxspendingprevout. Look only
- * through the last twelve active blocks for mined spends. No hit is unknown. */
-export async function findFundingSpends(
+interface IChainBlock {
+	height: number;
+	hash: string;
+}
+interface ISpend {
+	index: number;
+	txid: string;
+	confirmations: number;
+}
+
+// Bound work on both branches. Never return a partial replacement history.
+const maxBranch = 288;
+function incompleteHistory(): Error {
+	return new Error(
+		'Incomplete recovery history: branch exceeds ' + maxBranch + ' blocks'
+	);
+}
+async function commonAncestor(
 	core: Core,
-	funding: Transaction,
-	height: number,
-	tip: string
-): Promise<ILndFundingSpend[]> {
-	if (funding.ins.length !== 2 || funding.outs.length !== 1)
-		throw new Error('Unexpected funding shape');
-	const fundingId = funding.getId();
-	const points = funding.ins.map((input) => ({
-		txid: Buffer.from(input.hash).reverse().toString('hex'),
-		vout: input.index
-	}));
-	points.push({ txid: fundingId, vout: 0 });
-	const targets = ['payer', 'provider', 'funding'] as const;
+	previous: IChainBlock,
+	height: number
+): Promise<IChainBlock> {
+	let cursor = { height: previous.height, hash: hash(previous.hash) };
+	if (!Number.isSafeInteger(cursor.height) || cursor.height <= 0)
+		throw new Error('Invalid recovery block');
+	for (;;) {
+		const stale = previous.height - cursor.height;
+		const active = height - cursor.height;
+		if (active > maxBranch) throw incompleteHistory();
+		if (active >= 0) {
+			const current = await core.rpc<string>('getblockhash', [cursor.height]);
+			if (hash(current) === cursor.hash) return cursor;
+		}
+		if (active === maxBranch || stale === maxBranch) throw incompleteHistory();
+		if (cursor.height === 0) throw new Error('Missing common ancestor');
+		const header = await core.rpc<IChainBlock & { previousblockhash: string }>(
+			'getblockheader',
+			[cursor.hash]
+		);
+		if (header.hash !== cursor.hash || header.height !== cursor.height)
+			throw new Error('Inconsistent recovery header');
+		cursor = {
+			height: cursor.height - 1,
+			hash: hash(header.previousblockhash)
+		};
+	}
+}
+
+/** Check the mempool around a walk back from one tip. When a saved block
+ * was displaced, cover the entire replacement branch and verify its join. */
+export async function findOutpointSpends(
+	core: Core,
+	points: IPrevout[],
+	tip: IChainBlock,
+	displaced?: IChainBlock
+): Promise<ISpend[]> {
+	const { height } = tip;
+	if (!Number.isSafeInteger(height) || height < 0)
+		throw new Error('Invalid chain height');
+	const ancestor = displaced && (await commonAncestor(core, displaced, height));
+	const depthLimit = Math.max(
+		Math.min(height, 12),
+		ancestor ? height - ancestor.height : 0
+	);
 	const mempool = async (): Promise<(string | undefined)[]> => {
 		const rows = await core.rpc<(IPrevout & { spendingtxid?: string })[]>(
 			'gettxspendingprevout',
@@ -84,21 +131,21 @@ export async function findFundingSpends(
 		return rows.map((row) => row.spendingtxid);
 	};
 	const before = await mempool();
-	const spends: ILndFundingSpend[] = [];
+	const spends: ISpend[] = [];
 	const add = (index: number, txid: string, confirmations: number): void => {
-		if (txid === fundingId) return;
-		const target = targets[index];
-		if (spends.some((spend) => spend.target === target))
+		if (spends.some((spend) => spend.index === index))
 			throw new Error('Inconsistent funding spend evidence');
-		spends.push({ target, txid: hash(txid), confirmations });
+		spends.push({ index, txid: hash(txid), confirmations });
 	};
 	before.forEach((id, i) => {
 		if (id !== undefined) add(i, id, 0);
 	});
 
 	// Follow the parent hashes from the same tip reviewed with LND.
-	let blockHash = tip;
-	for (let depth = 1; depth <= Math.min(height, 12); depth++) {
+	let blockHash = hash(tip.hash);
+	if (ancestor?.height === height && blockHash !== ancestor.hash)
+		throw new Error('Inconsistent common ancestor');
+	for (let depth = 1; depth <= depthLimit; depth++) {
 		const block = await core.rpc<{
 			hash: string;
 			height: number;
@@ -114,10 +161,44 @@ export async function findFundingSpends(
 			}
 		}
 		blockHash = hash(block.previousblockhash);
+		if (ancestor?.height === height - depth && blockHash !== ancestor.hash)
+			throw new Error('Inconsistent common ancestor');
 	}
 	// A replacement or eviction need not change the chain tip.
 	const after = await mempool();
 	if (!after.every((id, i) => id === before[i]))
 		throw new Error('Funding spend changed during review');
+	if (ancestor && (await core.rpc('getbestblockhash')) !== tip.hash)
+		throw new Error('Changed recovery tip');
 	return spends;
+}
+
+export async function findFundingSpends(
+	core: Core,
+	funding: Transaction,
+	height: number,
+	tip: string,
+	displaced?: IChainBlock
+): Promise<ILndFundingSpend[]> {
+	if (funding.ins.length !== 2 || funding.outs.length !== 1)
+		throw new Error('Unexpected funding shape');
+	const fundingId = funding.getId();
+	const points = funding.ins.map((input) => ({
+		txid: Buffer.from(input.hash).reverse().toString('hex'),
+		vout: input.index
+	}));
+	points.push({ txid: fundingId, vout: 0 });
+	const targets = ['payer', 'provider', 'funding'] as const;
+	const spends = await findOutpointSpends(
+		core,
+		points,
+		{ height, hash: tip },
+		displaced
+	);
+	return spends
+		.filter((row) => row.txid !== fundingId)
+		.map(({ index, ...row }) => ({
+			target: targets[index],
+			...row
+		}));
 }

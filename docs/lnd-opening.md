@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 70 regtest cases
+## Reproduce the 75 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
@@ -28,7 +28,7 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-histor
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and five cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and ten cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -195,7 +195,11 @@ Use `captureLndRegtestCheckpoint(core, lnd, storage, requestId)` to make a fresh
 
 An optional fifth argument can still compare a previous local snapshot for a reorg. It cannot replace a saved observation or establish late confirmation on its own. If the owner misses cancellation and returns after inclusion, the result is unresolved. Do not reconstruct the missing observation from the closing row or the provider. A checkpoint alone cannot prove that the channel never updated.
 
-If [gettxout](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/) cannot find the signed funding output, the monitor checks both input outpoints and the channel output. It reads [mempool spenders](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxspendingprevout/) before and after walking up to **12 blocks** back from the shared tip. It rejects changes between those two mempool reads. Each `spends` entry identifies the target (`payer`, `provider` or `funding`), spending txid and depth. Zero depth means the spender was in the local mempool. The original transaction spending its two inputs is expected. An empty result cannot prove that either input is safe to reuse. The 12-block bound limits local RPC work and has no finality meaning.
+If [gettxout](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/) cannot find the signed funding output, the monitor checks both input outpoints and the channel output. The ordinary lookup covers up to **12 recent blocks**. With a displaced prior observation, [Roux](../src/direct-funding/lnd-chain.ts) follows the saved headers back to a block still on the active chain. It walks the active blocks backwards from the shared tip, checking each hash and height and verifying that the branches join at that ancestor. It covers the full replacement branch and at least the ordinary window when available.
+
+The monitor compares [mempool spenders](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxspendingprevout/) before and after the scan and rechecks the tip. Each `spends` entry identifies the target (`payer`, `provider` or `funding`), spending transaction ID and depth. Zero depth means the spender was in the local mempool. Roux excludes the original funding transaction. The status remains `reorged` even when the monitor identifies a conflict.
+
+The rescan permits up to **288 blocks per branch** to bound local RPC work. This limit has no finality meaning. Missing data, inconsistent ancestry, a changed tip or mempool spender, or either branch exceeding the limit makes the review fail without partial results. A lookup with no displaced observation can miss older spends. Keep the original records and reservation in either case. An empty result cannot establish that a retry is safe.
 
 The two conflict tests use the isolated miner to include a competing transaction spending one fixture coin back to the same wallet. They disconnect that block, mine an empty branch and observe the conflict in the mempool. The miner then includes the original signed funding transaction for six confirmations and disconnects those blocks as well. The saved observations detect both forks. Each run counts one funding signature request, one submission and no explicit unlock through Roux. Attempts with the same request ID and with a new ID for the reserved coin both fail.
 
@@ -310,10 +314,10 @@ The experiment flushes confirmed chain state and reuses the original data direct
 
 ## When the chain changes while the owner is offline
 
-Run the [five paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
+Run the [ten paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
 
 ```sh
-npx mocha --exit tests/unit/lnd-exit-outage.test.ts
+npx mocha --exit tests/unit/lnd-chain.test.ts tests/unit/lnd-exit-outage.test.ts
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts --grep fork-
 ```
 
@@ -326,8 +330,15 @@ The second miner syncs over loopback, then disconnects. The controller waits for
 | `fork-peer` | The provider's pre-signed initial commitment spends the channel output in place of the owner's close. | Identify the competing txid and stop before publishing the sweep. |
 | `fork-input` | A transaction spending the provider's original coin displaces the funding transaction and five descendants. | Identify the competing txid and stop before either recovery signature. |
 | `fork-extend` | The miner adds a block without replacing the recorded close. | Keep the original delay and verify the confirmed 99,500 sat payout. |
+| `fork-deep-provider` | The provider input is spent four blocks later than the original funding. | Identify the spend at depth 21. Refuse a later review after the replacement branch grows to 289 blocks. |
+| `fork-deep-payer` | The payer input is spent two blocks earlier than the original funding. | Identify the spend at depth 27, before the old funding height. |
+| `fork-deep-peer` | The peer's initial commitment confirms five blocks later than the owner's close. | Identify the spend at depth 20 and withhold the sweep. |
+| `fork-deep-early` | The peer's initial commitment confirms one block earlier, replacing the recovery decision too. | Check the later saved close as well as the decision. Identify the spend at depth 26. |
+| `fork-deep-payout` | The identical signed payout moves three blocks later. | Refuse the displaced payout at depth 22 even though the wallet recognizes the coin. |
 
-The [owner](../tests/wire/lnd-scb/exit-chain.ts) checks the original decision block, then the recorded close and payout blocks before advancing. On a displaced decision it checks both funding inputs using the existing mempool and twelve-block lookup. For a displaced close or payout it inspects the replacement block at that height for a spend of the same outpoint. A spender at a different height can remain unidentified. Missing evidence always stops progress.
+Use `--grep fork-deep-` to select just the last five cases. Each starts with 24 confirmations of the original transaction. The two input cases compare a plain lookup with a review using the original local observation. The plain lookup misses the spend. The review must report the exact input, transaction ID and depth with state `reorged`.
+
+The [owner](../tests/wire/lnd-scb/exit-chain.ts) checks the original decision block, then the recorded close and payout blocks before advancing. At the first displaced block, it checks the inputs of that record and all later saved transactions together. A matching spend at a different height is evidence for the refusal. Even a complete rescan cannot update the saved decision.
 
 In each changed history, a fresh owner must refuse twice, including after another block. The controller compares the journal and wallet reservations byte for byte and counts every signature and publication request. The competing transaction ID must match the one mined. Even when a wallet recognizes the original payout again, the saved block still needs review. No test rewrites the old block hash or clears the reservation.
 

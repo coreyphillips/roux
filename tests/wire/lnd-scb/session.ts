@@ -9,15 +9,27 @@ export type Session = Pick<
 		payerPoint: string;
 	};
 
-// Both chain tests use the same locally reviewed fixture terms.
+export function openingTerms({
+	recipient,
+	provider,
+	point
+}: Pick<Session, 'recipient' | 'provider' | 'point'>): IOpeningTerms {
+	return {
+		recipient,
+		provider,
+		point,
+		capacitySat: 150000,
+		localBalanceSat: 100000,
+		maxReserveSat: 1500
+	};
+}
+
+// All paired tests use the same locally reviewed fixture terms.
 export function openingOptions(
 	event: Session,
 	requestId: string
 ): ILndRegtestFunding {
 	const {
-		recipient,
-		provider,
-		point,
 		payerPoint,
 		core,
 		lnd,
@@ -34,14 +46,9 @@ export function openingOptions(
 		readBackup,
 		keys: { start: { funding: 0, payment: 0 }, count: 4 },
 		terms: {
-			recipient,
-			provider,
-			point,
+			...openingTerms(event),
 			payerPoint,
 			requestId,
-			capacitySat: 150000,
-			localBalanceSat: 100000,
-			maxReserveSat: 1500,
 			maxMinerFeeSat: 1000,
 			expiresAtMs: Date.now() + 60000
 		}

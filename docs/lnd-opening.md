@@ -4,6 +4,8 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
+To try the full flow, use the [connected Roux Web test](https://github.com/coreyphillips/roux-web/blob/feat/channel-funding-preview/docs/channel-regtest.md). See the [pilot assessment](lnd-pilot.md) for the release decision.
+
 ## Reproduce the 88 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
@@ -54,6 +56,12 @@ The `roux/lnd` entry point separates observation, an explicit regtest spend and 
 3. Use `observeLndOpening` to check the pending or initial active balance. A pending row alone omits the funding script. The observer reconstructs that script from the two funding keys, verifies LND's signature on the provider commitment and matches the anchored payout to LND's own payment key. An observation alone cannot trigger a payment.
 4. Supply exact local indices to the observer or a bounded search such as `{ start: { funding: 0, payment: 0 }, count: 4 }`. Roux searches each family separately and derives at most 64 candidates per family. It never advances key indices. A used wallet needs local hints that cover its actual keys. The offline test advances each family by a different amount during setup.
 5. Only `fundLndRegtestChannel` initiates a spend. Use a trusted, wallet-scoped Core RPC connection and a durable ledger shared by all processes using that wallet. The function requires a pending opening at the same chain tip. It checks [both unspent outputs](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/gettxout/), wallet ownership, provider contribution, miner fee and provider signature. Before signing it verifies and stores the recovery data described below. It records the request and coin, [locks the payer coin](https://bitcoincore.org/en/doc/30.0.0/rpc/wallet/lockunspent/), then reads both inputs again. The local wallet signs last. Roux verifies both SIGHASH_ALL witnesses, stores the signed bytes and runs [testmempoolaccept](https://bitcoincore.org/en/doc/30.0.0/rpc/rawtransactions/testmempoolaccept/) before local broadcast.
+
+### Ask for confirmation after local verification
+
+A trusted local caller of `fundLndRegtestChannel` can supply `approve(review)`. Roux presents a frozen summary of the checked nodes, input and channel point, balances, costs, confirmation depth and deadlines. The callback receives no credentials, signed transaction or backup bytes. Only a literal `true` proceeds. A refusal, exception or expired review stops before the wallet reservation. After approval Roux checks the pending channel and funding window again before continuing. A caller that omits the callback is responsible for prior approval of the exact terms.
+
+The web test keeps the callback on the server. The browser can only accept or decline a specific decision. It cannot supply a replacement transaction, recipient, invoice or amount.
 
 ## Save a verified opening before signing
 

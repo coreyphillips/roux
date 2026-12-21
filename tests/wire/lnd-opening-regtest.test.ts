@@ -10,39 +10,18 @@ import {
 	getLndRegtestRecoveryStatus,
 	listLndRegtestFundingAttempts,
 	ILndRegtestFunding,
-	IOpeningTerms,
 	observeLndOpening
 } from '../../src/lnd';
-import { openingOptions, Session } from './lnd-scb/session';
+import { openingOptions, openingTerms, Session } from './lnd-scb/session';
 import { readBackup } from './lnd-scb/reader';
 import { FileStorage } from '../../src/storage';
 
-interface IObservation extends Pick<ILndRegtestFunding, 'lnd' | 'evidence'> {
+type Observation = Pick<
+	Session,
+	'lnd' | 'evidence' | 'recipient' | 'provider' | 'point'
+> & {
 	phase: 'pending' | 'active';
-	recipient: string;
-	provider: string;
-	point: string;
-}
-
-interface ISession
-	extends IObservation,
-		Pick<
-			ILndRegtestFunding,
-			'core' | 'providerSignedHex' | 'receiverCommitmentPoint'
-		> {
-	payerPoint: string;
-}
-
-function terms({ recipient, provider, point }: IObservation): IOpeningTerms {
-	return {
-		recipient,
-		provider,
-		point,
-		capacitySat: 150000,
-		localBalanceSat: 100000,
-		maxReserveSat: 1500
-	};
-}
+};
 
 describe('Self-funding to stock LND from the owner’s Core wallet', function () {
 	this.timeout(150_000);
@@ -66,10 +45,10 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 			const keys = { start: { funding: 0, payment: 0 }, count: 4 };
 			let recovery: () => ReturnType<typeof getLndRegtestRecoveryStatus>;
 			let reconcile: () => ReturnType<typeof getLndRegtestFundingStatus>;
-			const observe = async (event: IObservation): Promise<void> => {
+			const observe = async (event: Observation): Promise<void> => {
 				const result = await observeLndOpening(
 					event.lnd,
-					terms(event),
+					openingTerms(event),
 					event.evidence,
 					keys
 				);
@@ -87,15 +66,8 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				phases.push(event.phase);
 			};
 			const calls: string[] = [];
-			const selfFund = async (event: ISession): Promise<string> => {
-				const { lnd, evidence, providerSignedHex, payerPoint } = event;
-				const approved = {
-					...terms(event),
-					payerPoint,
-					maxMinerFeeSat: 1000,
-					requestId: randomBytes(32).toString('hex'),
-					expiresAtMs: Date.now() + 60000
-				};
+			const selfFund = async (event: Session): Promise<string> => {
+				const { lnd, evidence, providerSignedHex } = event;
 				const core = {
 					async rpc<T>(method: string, params?: unknown[]): Promise<T> {
 						calls.push(method);
@@ -105,16 +77,11 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 						return result;
 					}
 				};
-				const options = {
-					receiverCommitmentPoint: event.receiverCommitmentPoint,
-					readBackup,
-					lnd,
-					core,
-					keys,
-					terms: approved,
-					evidence,
-					providerSignedHex
-				};
+				const options = openingOptions(
+					{ ...event, core },
+					randomBytes(32).toString('hex')
+				);
+				const approved = options.terms;
 				const fund = (
 					changes: Partial<ILndRegtestFunding> = {}
 				): Promise<string> =>
@@ -177,6 +144,28 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 					}),
 					/retain self-funding recovery data/
 				);
+				if (!recoverOffline) {
+					await assert.rejects(
+						fund({
+							approve: async (review): Promise<boolean> => {
+								assert(Object.isFrozen(review));
+								assert.equal(review.point, event.point);
+								assert.equal(review.walletCostSat, 101000);
+								assert.equal(review.requiredConfs, requireSix ? 6 : 1);
+								assert(
+									!(
+										'lnd' in review ||
+										'providerSignedHex' in review ||
+										'backup' in review
+									)
+								);
+								return false;
+							}
+						}),
+						/not approved/
+					);
+					assert.deepEqual(listLndRegtestFundingAttempts(storage()), []);
+				}
 				assert(!calls.includes('lockunspent'));
 				assert(!calls.includes('signrawtransactionwithwallet'));
 				assert(!calls.includes('sendrawtransaction'));
@@ -184,7 +173,13 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 				if (recoverOffline) {
 					await assert.rejects(fund(), /lost broadcast reply/);
 				} else {
-					assert.equal(await fund(), id);
+					assert.equal(
+						await fund({
+							approve: async ({ requestId }): Promise<boolean> =>
+								requestId === approved.requestId
+						}),
+						id
+					);
 				}
 				// Reopen the ledger. Never sign again, even after an ambiguous RPC.
 				await assert.rejects(fund(), /already attempted/);

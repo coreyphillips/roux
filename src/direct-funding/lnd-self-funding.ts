@@ -53,7 +53,27 @@ export interface ISelfFundingTerms extends IOpeningTerms {
 	expiresAtMs: number;
 }
 
+/** Public confirmation details. Keep node access, witnesses and backup bytes local. */
+export interface ILndRegtestFundingReview {
+	requestId: string;
+	point: string;
+	payerPoint: string;
+	recipient: string;
+	provider: string;
+	capacitySat: number;
+	localBalanceSat: number;
+	reserveSat: number;
+	walletCostSat: number;
+	feeSat: number;
+	requiredConfs: number;
+	expiryHeight: number;
+	expiresAtMs: number;
+}
+
 export interface ILndRegtestFunding {
+	/** Optional local decision after verification, before the first reservation.
+	 * Without this callback the caller has already authorized the terms. */
+	approve?: (review: Readonly<ILndRegtestFundingReview>) => Promise<boolean>;
 	/** Trusted local connections. Core must select the payer wallet. */
 	core: Core;
 	lnd: Parameters<typeof observeLndOpening>[0];
@@ -492,8 +512,13 @@ export async function fundLndRegtestChannel(
 	options: ILndRegtestFunding,
 	storage: IWalletDataStorage
 ): Promise<string> {
-	const { core, providerSignedHex, receiverCommitmentPoint, readBackup } =
-		options;
+	const {
+		core,
+		providerSignedHex,
+		receiverCommitmentPoint,
+		readBackup,
+		approve
+	} = options;
 	const terms = { ...options.terms };
 	const evidence = { ...options.evidence };
 	const lnd = { ...options.lnd };
@@ -529,6 +554,36 @@ export async function fundLndRegtestChannel(
 			'LND funding window changed'
 		);
 	};
+	if (approve) {
+		checkExpiry(terms);
+		const accepted = await approve(
+			Object.freeze({
+				requestId: terms.requestId,
+				point: terms.point,
+				payerPoint: terms.payerPoint,
+				recipient: terms.recipient,
+				provider: terms.provider,
+				capacitySat: terms.capacitySat,
+				localBalanceSat: observation.localBalanceSat,
+				reserveSat: observation.reserveSat,
+				walletCostSat: payer.sats,
+				feeSat,
+				requiredConfs: recovery.requiredConfs,
+				expiryHeight: recovery.expiryHeight,
+				expiresAtMs: terms.expiresAtMs
+			})
+		);
+		check(accepted === true, 'Opening was not approved');
+		checkExpiry(terms);
+		await recheckWindow();
+		const current = await observeLndOpening(lnd, terms, evidence, keys, tip);
+		check(
+			current.state === 'pending' &&
+				current.reserveSat === observation.reserveSat &&
+				current.localBalanceSat === observation.localBalanceSat,
+			'Opening changed during approval'
+		);
+	}
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
 		'Chain tip changed during review'

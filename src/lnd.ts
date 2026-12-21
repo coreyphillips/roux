@@ -118,6 +118,7 @@ export {
 } from './direct-funding/lnd-self-funding';
 export type {
 	ILndRegtestFunding,
+	ILndRegtestFundingReview,
 	ILndRegtestRecoveryStatus,
 	ISelfFundingTerms
 } from './direct-funding/lnd-self-funding';

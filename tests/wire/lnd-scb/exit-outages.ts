@@ -107,14 +107,12 @@ export async function exerciseOutages(
 			mode === 'fork-deep-payer' ||
 			mode === 'fork-deep-provider' ||
 			mode === 'fork-resume-provider' ||
-			mode === 'fork-prune-provider' ||
-			mode === 'fork-prune-switch-provider';
+			prune?.endsWith('-provider');
 		const payout =
 			mode === 'fork-payout' ||
 			mode === 'fork-deep-payout' ||
 			mode === 'fork-resume-payout' ||
-			mode === 'fork-prune-payout' ||
-			mode === 'fork-prune-switch-payout';
+			prune?.endsWith('-payout');
 		const status = (
 			prior?: ILndRegtestRecoveryStatus
 		): Promise<ILndRegtestRecoveryStatus> => {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import {
+	createLndRegtestBlockTransfer,
+	ILndRegtestBlockTransfer,
 	getLndRegtestScanSources,
 	LndRegtestScanSources,
 	requestLndRegtestScanBlock,
@@ -34,7 +36,13 @@ function fixture(): {
 		peers: { id: number; version: number }[];
 		moveOn?: string;
 		inspections: number;
+		onRequest?: () => void;
+		onInspect?: () => void;
 	};
+	transfer: (
+		ids?: readonly number[],
+		input?: ILndRegtestScanPending
+	) => ILndRegtestBlockTransfer;
 	sources: (ids: readonly number[]) => Promise<LndRegtestScanSources>;
 	request: (input?: ILndRegtestScanPending, peer?: number) => Promise<string>;
 } {
@@ -53,6 +61,8 @@ function fixture(): {
 			{ id: 6, version: 0 }
 		],
 		moveOn: undefined as string | undefined,
+		onRequest: undefined as (() => void) | undefined,
+		onInspect: undefined as (() => void) | undefined,
 		inspections: 0
 	};
 	const rpc = async <T>(method: string, params: unknown[] = []): Promise<T> => {
@@ -60,6 +70,7 @@ function fixture(): {
 		switch (method) {
 			case 'getpeerinfo':
 				state.inspections++;
+				state.onInspect?.();
 				return state.peers as T;
 			case 'getblockchaininfo':
 				return {
@@ -80,6 +91,7 @@ function fixture(): {
 				return state.block as T;
 			case 'getblockfrompeer':
 				state.requests.push(params);
+				state.onRequest?.();
 				if (state.reply instanceof Error) throw state.reply;
 				return state.reply as T;
 			default:
@@ -88,6 +100,8 @@ function fixture(): {
 	};
 	return {
 		state,
+		transfer: (ids = [4, 8], input = scan) =>
+			createLndRegtestBlockTransfer({ rpc }, input, ids),
 		sources: (ids) => getLndRegtestScanSources({ rpc }, scan, ids),
 		request: (input = scan, peer = 0) =>
 			requestLndRegtestScanBlock({ rpc }, input, peer)
@@ -220,5 +234,150 @@ describe('Requesting an unavailable stock LND scan block', () => {
 			[hash, 0],
 			[hash, 5]
 		]);
+	});
+});
+
+describe('Switching history sources for one missing block', () => {
+	it('keeps a stalled connection distinct from delivery and never selects a fallback', async () => {
+		const { state, transfer } = fixture();
+		const pending = transfer();
+		assert.equal(await pending.request(4, 5), 'stalled');
+		await assert.rejects(pending.request(4, 5), /Already requested/);
+		assert.deepEqual(state.requests, [[hash, 4]]);
+		assert.equal(await pending.request(8, 5), 'stalled');
+		assert.deepEqual(state.requests, [
+			[hash, 4],
+			[hash, 8]
+		]);
+	});
+
+	it('pins the gap and selection, rejecting concurrent or unselected requests', async () => {
+		const { state, transfer } = fixture();
+		const ids = [4, 8];
+		const input = { ...scan, missingBlock: { ...missingBlock } };
+		const pending = transfer(ids, input);
+		input.missingBlock.hash = tip;
+		input.tip = hash;
+		ids.push(6);
+		await assert.rejects(pending.request(6, 10), /Unselected/);
+		const first = pending.request(4, 5);
+		await assert.rejects(pending.request(8, 10), /in progress/);
+		assert.equal(await first, 'stalled');
+		assert.deepEqual(state.requests, [[hash, 4]]);
+	});
+
+	it('checks a late arrival before switching, including while reading the peer list', async () => {
+		for (const during of [false, true]) {
+			const { state, transfer } = fixture();
+			const pending = transfer();
+			assert.equal(await pending.request(4, 5), 'stalled');
+			if (during)
+				state.onInspect = (): void => {
+					state.block = missingBlock;
+				};
+			else state.block = missingBlock;
+			assert.equal(await pending.request(8, 10), 'available');
+			assert.deepEqual(state.requests, [[hash, 4]]);
+		}
+	});
+
+	it('observes a delivered block even if the scheduling reply never arrives', async () => {
+		const { state, transfer } = fixture();
+		state.reply = new Promise(() => {});
+		state.onRequest = (): void => {
+			state.block = missingBlock;
+		};
+		assert.equal(await transfer().request(4, 5000), 'available');
+		assert.deepEqual(state.requests, [[hash, 4]]);
+	});
+
+	it('isolates late successes and errors from a subsequent explicit request', async () => {
+		for (const failed of [false, true]) {
+			const { state, transfer } = fixture();
+			let finish!: () => void;
+			state.reply = new Promise((resolve, reject) => {
+				finish = (): void =>
+					failed ? reject(new Error('Late failure')) : resolve({});
+			});
+			const pending = transfer();
+			assert.equal(await pending.request(4, 5), 'no-reply');
+			assert.deepEqual(state.requests, [[hash, 4]]);
+			state.reply = {};
+			state.onRequest = (): void => {
+				finish();
+				state.block = missingBlock;
+			};
+			assert.equal(await pending.request(8, 10), 'available');
+			assert.deepEqual(state.requests, [
+				[hash, 4],
+				[hash, 8]
+			]);
+		}
+	});
+
+	it('does not carry over an old peer ID or retry when both sources leave', async () => {
+		const { state, transfer } = fixture();
+		state.onRequest = (): void => {
+			state.peers = [{ id: 9, version: 70016 }];
+		};
+		const pending = transfer();
+		assert.equal(await pending.request(4, 20), 'disconnected');
+		assert.equal(await pending.request(8, 20), 'disconnected');
+		await assert.rejects(pending.request(9, 20), /Unselected/);
+		assert.deepEqual(state.requests, [[hash, 4]]);
+	});
+
+	it('refuses a stale tip while waiting or before switching to a connected peer', async () => {
+		const { state, transfer } = fixture();
+		const pending = transfer();
+		state.moveOn = 'getblockfrompeer';
+		await assert.rejects(pending.request(4, 5), /Changed restoration tip/);
+		await assert.rejects(pending.request(8, 5), /Changed restoration tip/);
+		assert.deepEqual(state.requests, [[hash, 4]]);
+	});
+
+	it('requires a matching local block after an already-downloaded race', async () => {
+		for (const present of [true, false]) {
+			const { state, transfer } = fixture();
+			state.reply = new BitcoinCoreRpcError(
+				'getblockfrompeer',
+				-1,
+				'Block already downloaded'
+			);
+			if (present)
+				state.onRequest = (): void => {
+					state.block = missingBlock;
+				};
+			const result = transfer().request(8, 5);
+			if (present) assert.equal(await result, 'available');
+			else await assert.rejects(result, /Block already downloaded/);
+			assert.deepEqual(state.requests, [[hash, 8]]);
+		}
+	});
+
+	it('propagates failed and malformed schedules with no implicit retry', async () => {
+		const { state, transfer } = fixture();
+		const pending = transfer();
+		state.reply = new Error('RPC unavailable');
+		await assert.rejects(pending.request(4, 5), /RPC unavailable/);
+		state.reply = null;
+		await assert.rejects(
+			pending.request(8, 5),
+			/Unexpected block request reply/
+		);
+		assert.deepEqual(state.requests, [
+			[hash, 4],
+			[hash, 8]
+		]);
+	});
+
+	it('rejects invalid timeouts, peers and stale hashes before submission', async () => {
+		const { state, transfer } = fixture();
+		assert.throws(() => transfer([-1]), /Expected local peer IDs/);
+		for (const ms of [-1, 0, 1.1, NaN, Infinity, 2147483648])
+			await assert.rejects(transfer().request(4, ms), /Invalid block wait/);
+		state.active = tip;
+		await assert.rejects(transfer().request(4, 10), /same synced/);
+		assert.deepEqual(state.requests, []);
 	});
 });

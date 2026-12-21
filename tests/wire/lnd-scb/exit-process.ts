@@ -30,6 +30,7 @@ export interface IFixture {
 		connect(): Promise<number>;
 		disconnect(): Promise<void>;
 		restart(): Promise<void>;
+		pausePrimary?(): () => void;
 	};
 }
 

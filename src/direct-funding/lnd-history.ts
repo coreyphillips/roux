@@ -1,4 +1,5 @@
 /** Request one missing block only at the local operator's direction. */
+import { setTimeout as sleep } from 'node:timers/promises';
 import { BitcoinCoreRpcError } from '../swaps/bitcoin-core-chain';
 import { Core, hash, IChainBlock } from './lnd-chain';
 import type { ILndRegtestScanPending } from './lnd-rescan';
@@ -113,6 +114,21 @@ export async function getLndRegtestScanSources(
 		: { state: 'disconnected' };
 }
 
+async function schedule(
+	core: Core,
+	block: IChainBlock,
+	peerId: number
+): Promise<void> {
+	const ack = await core.rpc('getblockfrompeer', [block.hash, peerId]);
+	if (
+		!ack ||
+		typeof ack !== 'object' ||
+		Array.isArray(ack) ||
+		Object.keys(ack).length
+	)
+		throw new Error('Unexpected block request reply');
+}
+
 /** No automatic downloads. A successful request only schedules a transfer.
  * Resume the normal scan to verify any bytes that subsequently arrive. */
 export async function requestLndRegtestScanBlock(
@@ -124,15 +140,103 @@ export async function requestLndRegtestScanBlock(
 	const { tip } = scan;
 	const block = await missing(core, scan);
 	if (!block) return 'available';
-	const ack = await core.rpc('getblockfrompeer', [block.hash, peerId]);
-	if (
-		!ack ||
-		typeof ack !== 'object' ||
-		Array.isArray(ack) ||
-		Object.keys(ack).length
-	)
-		throw new Error('Unexpected block request reply');
+	await schedule(core, block, peerId);
 	// Core may have scheduled this request on a branch that is now stale.
 	await checkTip(core, tip);
 	return 'requested';
+}
+
+export type LndRegtestBlockDelivery =
+	| 'available'
+	| 'stalled'
+	| 'disconnected'
+	| 'no-reply';
+
+export interface ILndRegtestBlockTransfer {
+	request(peerId: number, waitMs: number): Promise<LndRegtestBlockDelivery>;
+}
+
+// Only this invocation sees its RPC reply. An earlier peer can still
+// deliver a block after the owner has requested it from a different peer.
+async function waitForBlock(
+	core: Core,
+	gap: ILndRegtestScanPending,
+	block: IChainBlock,
+	peerId: number,
+	waitMs: number
+): Promise<LndRegtestBlockDelivery> {
+	const deadline = performance.now() + waitMs;
+	const reply: { acknowledged: boolean; error?: unknown } = {
+		acknowledged: false
+	};
+	// Keep checking local data even if the scheduling reply is delayed.
+	// Both handlers are attached before polling, including for late errors.
+	void schedule(core, block, peerId).then(
+		() => {
+			reply.acknowledged = true;
+		},
+		(error: unknown) => {
+			reply.error = error;
+		}
+	);
+	for (;;) {
+		const current = await getLndRegtestScanSources(core, gap, [peerId]);
+		if ('error' in reply) {
+			const { error } = reply;
+			// A prior delivery can race the final check before submission.
+			if (
+				error instanceof BitcoinCoreRpcError &&
+				error.method === 'getblockfrompeer' &&
+				error.code === -1 &&
+				error.message === 'getblockfrompeer: Block already downloaded (-1)' &&
+				!(await missing(core, gap))
+			)
+				return 'available';
+			throw error;
+		}
+		if (current.state !== 'connected') return current.state;
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) return reply.acknowledged ? 'stalled' : 'no-reply';
+		await sleep(Math.min(250, remaining));
+	}
+}
+
+/** One gap on one Core connection. Each call explicitly selects one peer.
+ * The wait begins at submission. Read-only RPCs have their own timeouts.
+ * Discard this handle on reconnect, a changed gap or a new chain tip. */
+export function createLndRegtestBlockTransfer(
+	core: Core,
+	scan: ILndRegtestScanPending,
+	peerIds: readonly number[]
+): ILndRegtestBlockTransfer {
+	const gap = {
+		...scan,
+		missingBlock: scan.missingBlock && { ...scan.missingBlock }
+	};
+	const selected = new Set(peerIds);
+	if (![...selected].every(validId)) throw new Error('Expected local peer IDs');
+	const attempted = new Set<number>();
+	let busy = false;
+	return {
+		async request(peerId, waitMs): Promise<LndRegtestBlockDelivery> {
+			if (!selected.has(peerId)) throw new Error('Unselected history peer');
+			if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 2147483647)
+				throw new Error('Invalid block wait');
+			if (busy) throw new Error('Block request in progress');
+			busy = true;
+			try {
+				const source = await getLndRegtestScanSources(core, gap, [peerId]);
+				if (source.state !== 'connected') return source.state;
+				// A previous transfer may have landed during peer inspection.
+				const block = await missing(core, gap);
+				if (!block) return 'available';
+				if (attempted.has(peerId))
+					throw new Error('Already requested from this peer');
+				attempted.add(peerId);
+				return await waitForBlock(core, gap, block, peerId, waitMs);
+			} finally {
+				busy = false;
+			}
+		}
+	};
 }

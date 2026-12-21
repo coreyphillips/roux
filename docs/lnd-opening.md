@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 82 regtest cases
+## Reproduce the 84 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
@@ -28,7 +28,7 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-histor
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and seventeen cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and nineteen cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -275,6 +275,33 @@ if (result.state === 'scanning' && result.missingBlock) {
 
 The source check never connects to peers or schedules a download. A changed tip during peer inspection, block lookup or a successful request invalidates the result. A scheduled transfer can still finish. Do not blindly repeat it. Call the scan again with the same original records. If the old tip left the active chain, the scanner discards prior matches and starts from the original block, even if the requested hash survived. No scan or peer state authorizes payment.
 
+### When a connected archive stalls
+
+Use `createLndRegtestBlockTransfer` when you want to wait for the block and decide whether to change sources. Start with the latest missing block and the current IDs you chose on this Core node. Keep one handle for that gap. Each call can submit **one** request to the peer you name.
+
+```ts
+import { createLndRegtestBlockTransfer } from 'roux/lnd';
+
+if (result.state === 'scanning' && result.missingBlock) {
+    const transfer = createLndRegtestBlockTransfer(core, result, [primaryId, backupId]);
+    const status = await transfer.request(primaryId, 5_000);
+    console.log(result.missingBlock.height, status);
+    // Only on a separate choice by the owner for this same gap:
+    // await transfer.request(backupId, 5_000);
+}
+```
+
+| Result | Meaning |
+| --- | --- |
+| `available` | Local Core read the exact height and hash on the expected tip. Resume the scan to verify the contents and advance the cursor. |
+| `stalled` | Core acknowledged scheduling. The peer was still connected and the block was missing when the wait ended. |
+| `no-reply` | The scheduling reply was still outstanding when the wait ended. The request may have reached Core. |
+| `disconnected` | The selected connection was absent and the block was missing at the last check. Review the current peer IDs. |
+
+The wait in milliseconds starts at submission. Local inspection calls use the RPC client's own timeouts. Other RPC failures and a changed chain stop the attempt. A timeout cannot cancel the download. After any interruption, resume the original scan and confirm the same gap before choosing another source. A block can arrive while you decide. Roux checks local availability again before sending the next request. If the scan moved, Core restarted or the peers reconnected, discard the handle and start with fresh evidence and IDs.
+
+[Bitcoin Core may ignore an earlier response](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/getblockfrompeer/) after another request for the same block. A peer can learn which block you ask for. No source is selected automatically. Overlapping calls and duplicate submissions to one peer are blocked on the same handle. This guard is in memory and does not coordinate separate processes. If every selected peer fails, leave progress and reservations intact. A fresh attempt requires an explicit choice after reviewing the scan again.
+
 ## How the late recovery test works
 
 The disposable miner holds the signed transaction in its mempool for the full [LND timeout](https://github.com/lightningnetwork/lnd/blob/v0.21.0-beta/funding/manager.go#L3291-L3352). The test saves the exact cancellation block and outpoint while unconfirmed, restarts LND and only then permits inclusion. It checks that the cancellation block remains on the same chain. A mismatched block hash must stop the test before either signature.
@@ -386,7 +413,7 @@ The experiment flushes confirmed chain state and reuses the original data direct
 
 ## When the chain changes while the owner is offline
 
-Run the [seventeen paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
+Run the [nineteen paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
 
 ```sh
 npx mocha --exit tests/unit/lnd-chain.test.ts tests/unit/lnd-exit-outage.test.ts
@@ -433,14 +460,14 @@ Each [restart test](../tests/wire/lnd-scb/exit-rescan.ts) starts with 306 confir
 
 ## Interrupted history restoration
 
-Run the [four pruning cases](../tests/wire/lnd-scb/exit-prune.ts) from Roux after setup.
+Run the [six pruning cases](../tests/wire/lnd-scb/exit-prune.ts) from Roux after setup.
 
 ```sh
 npx mocha --exit tests/unit/lnd-rescan.test.ts tests/unit/lnd-history.test.ts
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts --grep fork-prune-
 ```
 
-All four tests replace 306 blocks while the original processes are down, add 300 blocks and prune the same Core data directory after LND catches up. In the first two cases the controller retrieves the transaction's block out of order, disconnects the only source, then restores seven consecutive blocks. It kills the owner before and after saving that partial review. It also kills Core and LND after a further block arrives but before the next review. The next owner checks what Core retained and resumes at the first gap.
+All six tests replace 306 blocks while the original processes are down, add 300 blocks and prune the same Core data directory after LND catches up. In the first two cases the controller retrieves the transaction's block out of order, disconnects the only source, then restores seven consecutive blocks. It kills the owner before and after saving that partial review. It also kills Core and LND after a further block arrives but before the next review. The next owner checks what Core retained and resumes at the first gap.
 
 - `fork-prune-provider` checks the owner and public monitor independently. Both must identify the competing provider input with 603 confirmations after 607 replacement blocks.
 - `fork-prune-payout` rejects the displaced payout block even after the same sweep returns with 604 confirmations. The original wallet still sees the 99,500 sat coin.
@@ -455,6 +482,15 @@ Use `--grep fork-prune-switch-` for the two [source interruption tests](../tests
 In both runs the requested block hash stays active. The previous tip does not. With zero peers, a new review rechecks the first eight blocks and stops at the ninth, with no partial result. Neither disconnected ID can request it. A repeated check preserves the cursor. Once one source returns, the owner checks all 608 replacement blocks. The journal and wallet reservations must remain unchanged.
 
 The fixture uses manual pruning on disposable regtest data. Both later forks start above the prune height where Core still has undo data. Only explicit scans can inspect the pruned chain in the owner harness. The signing path still requires the original unpruned setup.
+
+### Changing sources during a stalled request
+
+Use `--grep fork-prune-stall-` for the two [delivery tests](../tests/wire/lnd-scb/exit-history-stall.ts). The controller suspends only the walletless primary archive while its socket stays connected. Both tests first let a delayed block arrive before the owner chooses the backup. The backup must receive no request for that block. Then, after seven verified blocks, the tests exercise two different outcomes for the eighth block.
+
+- In `fork-prune-stall-provider` the test also holds Core's scheduling reply. The backup supplies block 2,131 while the primary is still paused. The delayed acknowledgement and the late block from the primary cannot change the result.
+- In `fork-prune-stall-payout` Core acknowledges the request for 2,281. The backup has pruned the same block and disconnects. The first peer's late response reaches the node but Core still cannot read the block. After checking the unchanged scan, the controller explicitly selects the full archive again.
+
+The tests compare peer block traffic with the local block read and check every requested hash and peer at the gap. The scan alone verifies 607 replacement blocks and reports the same outcomes as the first two pruning cases. Neither transfer path signs, publishes or releases a reservation.
 
 ## Remaining limits
 

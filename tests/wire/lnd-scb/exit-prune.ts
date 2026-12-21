@@ -13,6 +13,7 @@ import {
 } from '../../../src/lnd';
 import type { Session } from './session';
 import { exitProcess, IFixture } from './exit-process';
+import { interruptDelivery, lateBeforeSwitch } from './exit-history-stall';
 import {
 	connectedPair,
 	checkDisconnected,
@@ -23,7 +24,9 @@ export const prunedCases = [
 	'fork-prune-provider',
 	'fork-prune-payout',
 	'fork-prune-switch-provider',
-	'fork-prune-switch-payout'
+	'fork-prune-switch-payout',
+	'fork-prune-stall-provider',
+	'fork-prune-stall-payout'
 ] as const;
 
 // The paired fixture uses bitcoin-cli. Reproduce the SDK's JSON-RPC error
@@ -65,6 +68,7 @@ export async function exercisePrunedScan(
 	const core = client(session.core);
 	const provider = mode.endsWith('-provider');
 	const switching = mode.startsWith('fork-prune-switch-');
+	const stalling = mode.startsWith('fork-prune-stall-');
 	assert.equal(!!prior, provider);
 	const first = (await core.rpc<number>('getblockcount')) - 306;
 	let at = first + (provider ? (switching ? 280 : 4) : 3);
@@ -201,8 +205,17 @@ export async function exercisePrunedScan(
 	await missing(first);
 	assert.deepEqual(readFileSync(path), initial);
 	peer = await source.connect();
-	assert.equal(await requestLndRegtestScanBlock(core, gap, peer), 'requested');
-	await wait(await hashAt(first));
+	if (stalling) {
+		assert(source.pausePrimary);
+		await lateBeforeSwitch(core, gap, peer, source.pausePrimary, wait);
+		assert.deepEqual(readFileSync(path), initial);
+	} else {
+		assert.equal(
+			await requestLndRegtestScanBlock(core, gap, peer),
+			'requested'
+		);
+		await wait(await hashAt(first));
+	}
 	assert.equal(await requestLndRegtestScanBlock(core, gap, peer), 'available');
 	for (let h = first + 1; h < first + 7; h++) await fetch(h);
 	assert.equal(await run('scan-before'), 'killed');
@@ -214,7 +227,25 @@ export async function exercisePrunedScan(
 	const partial = readFileSync(path);
 	let resume: number;
 	let interrupted: ILndRegtestScanPending;
-	if (switching) {
+	if (stalling) {
+		assert(source.pausePrimary);
+		await interruptDelivery(
+			core,
+			next,
+			peer,
+			source.pausePrimary,
+			!provider,
+			async () => {
+				await missing(first + 7);
+				assert.deepEqual(readFileSync(path), partial);
+			}
+		);
+		assert.deepEqual(readFileSync(path), partial);
+		unchanged();
+		await source.disconnect();
+		resume = first + 8;
+		interrupted = await missing(resume);
+	} else if (switching) {
 		const ids = await interruptTransfer(
 			core,
 			fixture,

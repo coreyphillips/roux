@@ -16,7 +16,11 @@ const request = id(7000);
 const point = { txid: id(7100), vout: 3 };
 const original = (height: number): string => id(height + 10000);
 const shared = 100;
-const saved = { height: 406, hash: original(406) };
+const saved: {
+	height: number;
+	hash: string;
+	spends?: { confirmations: number }[];
+} = { height: 406, hash: original(406) };
 
 const initial = {
 	height: 407,
@@ -30,6 +34,8 @@ const initial = {
 	pruned: 0,
 	badHeader: false,
 	broken: 0,
+	staleCursor: 0,
+	returnAtPoll: 0,
 	mempool: false
 };
 
@@ -70,6 +76,7 @@ function history(height = 407): {
 			case 'getblockhash': {
 				const h = Number(params[0]);
 				assert(h <= state.height);
+				if (h === state.staleCursor && state.staleCursor) return id(9999) as T;
 				return active(h) as T;
 			}
 			case 'getblockheader': {
@@ -92,7 +99,8 @@ function history(height = 407): {
 				} as T;
 			}
 			case 'getblock': {
-				const h = parseInt(String(params[0]), 16) - state.offset;
+				const number = parseInt(String(params[0]), 16);
+				const h = number - (number >= 10000 ? 10000 : state.offset);
 				assert.deepEqual(params, [active(h), 2]);
 				state.blocks.push(h);
 				if (h === state.pruned)
@@ -115,6 +123,8 @@ function history(height = 407): {
 			}
 			case 'gettxspendingprevout': {
 				const changed = ++state.polls === state.movedAt;
+				if (state.returnAtPoll)
+					state.offset = state.polls < state.returnAtPoll ? 1000 : 0;
 				return [
 					{
 						...point,
@@ -151,6 +161,50 @@ describe('Resuming a displaced stock LND observation', () => {
 		root = mkdtempSync(join(tmpdir(), 'roux-rescan-'));
 	});
 	afterEach(() => rmSync(root, { recursive: true, force: true }));
+	it('includes an earlier checkpoint spend when saving and resuming the first batch', async () => {
+		const { state, read } = history(230);
+		const prior = {
+			height: 101,
+			hash: original(101),
+			spends: [{ confirmations: 6 }]
+		};
+		state.spend = 96;
+		const batch = await read(store(), prior);
+		assert(!Array.isArray(batch));
+		assert.equal(state.blocks[0], 96);
+		assert.deepEqual(await read(store(), prior), [
+			{ index: 0, txid: id(9000), confirmations: 135 }
+		]);
+	});
+	it('discards saved matches when the cursor is stale but the tip is active', async () => {
+		const { state, read } = history(250);
+		const prior = { height: 101, hash: original(101) };
+		const batch = await read(store(), prior);
+		assert(!Array.isArray(batch));
+		state.staleCursor = batch.cursorHeight;
+		state.pruned = 110;
+		state.spend = 120;
+		const retry = await read(store(), prior);
+		assert(!Array.isArray(retry) && retry.restarted);
+		assert.equal(retry.cursorHeight, 109);
+		state.staleCursor = 0;
+		state.pruned = 0;
+		await read(store(), prior);
+		assert.deepEqual(await read(store(), prior), [
+			{ index: 0, txid: id(9000), confirmations: 131 }
+		]);
+	});
+	it('never commits a partial cursor from a temporary fork', async () => {
+		const { state, read } = history(250);
+		const prior = { height: 101, hash: original(101) };
+		state.returnAtPoll = 2;
+		await assert.rejects(read(store(), prior), /Changed recovery/);
+		const batch = await read(store(), prior);
+		assert(!Array.isArray(batch) && !batch.restarted);
+		assert.deepEqual(await read(store(), prior), [
+			{ index: 0, txid: id(9000), confirmations: 146 }
+		]);
+	});
 	it('reopens each batch without repeating old headers or exposing early hits', async () => {
 		const { read, state } = history();
 		for (const cursor of [310, 214, 118, 178, 274, 370]) {

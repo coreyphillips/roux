@@ -67,7 +67,9 @@ interface IWriterLock {
 function checkRegularFile(file: string): void {
 	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
 	if (stat && (!stat.isFile() || stat.nlink !== 1))
-		throw new Error('Wallet files must be regular files without links');
+		throw new Error(
+			'Wallet files must be regular files without links: ' + file
+		);
 }
 
 /**

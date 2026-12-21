@@ -58,6 +58,26 @@ export interface IChainBlock {
 	height: number;
 	hash: string;
 }
+export interface IDisplacedBlock extends IChainBlock {
+	spends?: Pick<ILndFundingSpend, 'confirmations'>[];
+}
+
+// The cursor is exclusive. A spend with six confirmations at 131
+// is in block 126, so the ascending walk must start after 125.
+export function spendBoundary(saved: IDisplacedBlock): number {
+	let boundary = saved.height;
+	for (const { confirmations } of saved.spends ?? []) {
+		if (
+			!Number.isSafeInteger(confirmations) ||
+			confirmations < 0 ||
+			confirmations > saved.height
+		)
+			throw new Error('Invalid checkpoint spend depth');
+		boundary = Math.min(boundary, saved.height - confirmations);
+	}
+	return boundary;
+}
+
 export interface ISpend {
 	index: number;
 	txid: string;
@@ -150,7 +170,7 @@ export async function findOutpointSpends(
 	core: Core,
 	points: IPrevout[],
 	tip: IChainBlock,
-	displaced?: IChainBlock
+	displaced?: IDisplacedBlock
 ): Promise<ISpend[]> {
 	const { height } = tip;
 	if (!Number.isSafeInteger(height) || height < 0)
@@ -158,8 +178,10 @@ export async function findOutpointSpends(
 	const ancestor = displaced && (await commonAncestor(core, displaced, height));
 	const depthLimit = Math.max(
 		Math.min(height, 12),
-		ancestor ? height - ancestor.height : 0
+		ancestor ? height - ancestor.height : 0,
+		displaced ? height - spendBoundary(displaced) : 0
 	);
+	if (depthLimit > maxBranch) throw incompleteHistory();
 	const before = await mempoolSpenders(core, points);
 	const spends: ISpend[] = [];
 	const add = (index: number, txid: string, confirmations: number): void => {
@@ -201,7 +223,7 @@ export async function findFundingSpends(
 	funding: Transaction,
 	height: number,
 	tip: string,
-	displaced?: IChainBlock
+	displaced?: IDisplacedBlock
 ): Promise<ILndFundingSpend[]> {
 	const spends = await findOutpointSpends(
 		core,

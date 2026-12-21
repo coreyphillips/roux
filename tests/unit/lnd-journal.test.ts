@@ -184,7 +184,10 @@ describe('LND funding journal', function () {
 		);
 		assert.throws(() => new FileStorage(file + '.roux-lock'), /Reserved/);
 		linkSync(file, join(root, 'copy.json'));
-		assert.throws(() => wallet.saveWalletData('k', 'x'), /links/);
+		assert.throws(
+			() => wallet.saveWalletData('k', 'x'),
+			(error: Error) => error.message.includes(file)
+		);
 		assert.equal(wallet.loadWalletData('unrelated'), 'preserve');
 	});
 

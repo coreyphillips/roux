@@ -239,7 +239,7 @@ Use the provider's full URI, including its relay hint. Discovery defaults off. A
 
 ## Recover a swap
 
-Keep one ledger per wallet and network, run one swap writer per ledger, and back it up with your keys. `FileStorage` serializes individual writes using Node’s built-in SQLite and an empty `<ledger>.roux-lock` file. Leave that file in place. By default the ledger contains private claim or refund keys and may contain preimages. Log swap IDs and states, and keep full records private.
+Keep one ledger per wallet and network, run one swap writer per ledger, and back it up with your keys. Make an independent copy of the ledger. Hard links (`ln` or `cp -l`) and symbolic links can prevent saves during an active swap. `FileStorage` serializes individual writes using Node’s built-in SQLite and an empty `<ledger>.roux-lock` file. Leave that file in place. By default the ledger contains private claim or refund keys and may contain preimages. Log swap IDs and states, and keep full records private.
 
 <details>
 <summary>Keep swap recovery keys in your wallet or a separate seed file</summary>

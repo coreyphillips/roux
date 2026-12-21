@@ -7,6 +7,8 @@ import {
 	Core,
 	hash,
 	IChainBlock,
+	IDisplacedBlock,
+	spendBoundary,
 	IPrevout,
 	ISpend,
 	mempoolSpenders
@@ -56,7 +58,7 @@ function validBlock(block: IChainBlock): boolean {
 function restore(
 	raw: string,
 	binding: string,
-	saved: IChainBlock,
+	saved: IDisplacedBlock,
 	count: number
 ): IProgress {
 	const { data, checksum }: { data: IProgress; checksum: string } =
@@ -82,12 +84,13 @@ function restore(
 		return data;
 	}
 	const first = data.startHeight;
+	const boundary = spendBoundary(saved);
 	if (
 		!validBlock(ancestor) ||
 		first === undefined ||
 		!Number.isSafeInteger(first) ||
-		first < Math.max(0, ancestor.height - 12) ||
-		first > Math.min(ancestor.height, Math.max(0, tip.height - 12)) ||
+		first < Math.min(boundary, Math.max(0, ancestor.height - 12)) ||
+		first > Math.min(boundary, ancestor.height, Math.max(0, tip.height - 12)) ||
 		ancestor.height > saved.height ||
 		ancestor.height > tip.height ||
 		cursor.height < first ||
@@ -118,14 +121,21 @@ export async function resumeOutpointScan(
 	store: IWalletDataStorage,
 	requestId: string,
 	points: IPrevout[],
-	saved: IChainBlock,
+	saved: IDisplacedBlock,
 	tip: IChainBlock
 ): Promise<ILndRegtestScanPending | ISpend[]> {
 	if (isEphemeralStorage(store) || !store.commitWalletData)
 		throw new Error('Rescan needs durable atomic storage');
 	if (!validBlock(saved) || !saved.height || !validBlock(tip) || !points.length)
 		throw new Error('Invalid rescan request');
-	const binding = digest([hash(requestId), saved.height, saved.hash, points]);
+	const boundary = spendBoundary(saved);
+	const binding = digest([
+		hash(requestId),
+		saved.height,
+		saved.hash,
+		points,
+		...(boundary < saved.height ? [boundary] : [])
+	]);
 	const key = 'lnd-rescan:v1:' + binding;
 	const raw = store.loadWalletData(key);
 	const previous =
@@ -136,16 +146,18 @@ export async function resumeOutpointScan(
 		block.height <= tip.height &&
 		(await activeHash(block.height)) === block.hash;
 	if (await active(saved)) throw new Error('Original recovery block is active');
-	const restarted = !!previous && !(await active(previous.tip));
+	// A transient fork can leave a stale block cursor even when the
+	// original tip returns. Header cursors follow the displaced branch.
+	const restarted =
+		!!previous &&
+		(!(await active(previous.tip)) ||
+			(!!previous.ancestor &&
+				(!(await active(previous.ancestor)) ||
+					!(await active(previous.cursor)))));
 	const data: IProgress =
 		previous && !restarted
 			? previous
 			: { binding, tip, cursor: saved, hits: [] };
-	if (
-		data.ancestor &&
-		(!(await active(data.ancestor)) || !(await active(data.cursor)))
-	)
-		throw new Error('Inconsistent rescan ancestry');
 	data.tip = tip;
 	const before = await mempoolSpenders(core, points);
 	let remaining = batchSize;
@@ -153,7 +165,11 @@ export async function resumeOutpointScan(
 		const { cursor } = data;
 		if (await active(cursor)) {
 			data.ancestor = cursor;
-			const start = Math.min(cursor.height, Math.max(0, tip.height - 12));
+			const start = Math.min(
+				boundary,
+				cursor.height,
+				Math.max(0, tip.height - 12)
+			);
 			data.startHeight = start;
 			if (start < cursor.height)
 				data.cursor = { height: start, hash: await activeHash(start) };
@@ -222,6 +238,7 @@ export async function resumeOutpointScan(
 	const done = !!data.ancestor && data.cursor.height === tip.height;
 	if (
 		(done && data.cursor.hash !== tip.hash) ||
+		(data.ancestor && !done && !(await active(data.cursor))) ||
 		(await core.rpc('getbestblockhash')) !== tip.hash
 	)
 		throw new Error('Changed recovery tip');

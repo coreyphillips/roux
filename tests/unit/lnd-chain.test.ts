@@ -149,7 +149,8 @@ describe('Funding history on the local chain', () => {
 // original headers survive. The competing transaction is on the active chain.
 function replacementChain(
 	activeLength = 25,
-	oldLength = 24
+	oldLength = 24,
+	confirmations = 0
 ): {
 	read: () => ReturnType<typeof findFundingSpends>;
 	blocks: IBlock[];
@@ -158,6 +159,11 @@ function replacementChain(
 } {
 	const base = 300;
 	const tip = base + activeLength;
+	const depth = Math.max(
+		12,
+		activeLength,
+		activeLength - oldLength + confirmations
+	);
 	const saved = base + oldLength;
 	const oldHash = (h: number): string => id(h === base ? base : h + 1000);
 	const headers = Array.from({ length: oldLength }, (_, n) => ({
@@ -165,15 +171,12 @@ function replacementChain(
 		hash: oldHash(saved - n),
 		previousblockhash: oldHash(saved - n - 1)
 	}));
-	const blocks: IBlock[] = Array.from(
-		{ length: Math.max(12, activeLength) },
-		(_, n) => ({
-			height: tip - n,
-			hash: id(tip - n),
-			previousblockhash: id(tip - n - 1),
-			tx: []
-		})
-	);
+	const blocks: IBlock[] = Array.from({ length: depth }, (_, n) => ({
+		height: tip - n,
+		hash: id(tip - n),
+		previousblockhash: id(tip - n - 1),
+		tx: []
+	}));
 	const polls = [0, 1].map(() =>
 		[payer, provider, output].map((r) => ({ ...r }))
 	);
@@ -198,7 +201,7 @@ function replacementChain(
 					return blocks[active++] as T;
 				case 'getbestblockhash':
 					assert.equal(header, oldLength);
-					assert.equal(active, Math.max(12, activeLength));
+					assert.equal(active, depth);
 					assert.equal(poll, 2);
 					return id(tip) as T;
 				default:
@@ -213,12 +216,20 @@ function replacementChain(
 		read: () =>
 			findFundingSpends(core, funding, tip, id(tip), {
 				height: saved,
-				hash: oldHash(saved)
+				hash: oldHash(saved),
+				spends: [{ confirmations }]
 			})
 	};
 }
 
 describe('Replacement history from a displaced funding observation', () => {
+	it('rechecks a confirmed spend below a shallow fork after the tip grows', async () => {
+		const { blocks, read } = replacementChain(40, 1, 6);
+		blocks[44].tx.push({ txid: id(203), vin: [payer] });
+		assert.deepEqual(await read(), [
+			{ target: 'payer', txid: id(203), confirmations: 45 }
+		]);
+	});
 	it('checks both exact inputs across the twelve-block boundary', async () => {
 		const { blocks, read } = replacementChain();
 		blocks[3].tx.push({ txid: id(913), vin: [{ ...provider, vout: 1 }] });

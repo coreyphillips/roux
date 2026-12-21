@@ -316,7 +316,7 @@ async function reviewRecovery(
 	const { height } = view;
 	const displaced =
 		prior && !(await stillOnChain(core, prior, requestId, txid, height))
-			? { height: prior.height, hash: prior.tip }
+			? { height: prior.height, hash: prior.tip, spends: prior.spends }
 			: undefined;
 	let spends: ILndFundingSpend[] = [];
 	if (progress) {

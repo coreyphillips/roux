@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 61 regtest cases
+## Reproduce the 65 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
@@ -28,7 +28,7 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-histor
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six interrupted recoveries and seven concurrent recoveries. Append `--grep race-` to the last command to run just the seven concurrent cases. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries and four node outages. Append `--grep race-` or `--grep outage-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -283,6 +283,30 @@ Two child processes prepare conditional writes from the same prior state. A barr
 The two simultaneous races repeat contention at all five steps. At each step the next pair starts from the winning journal. After confirmation two independent readers must find the recovered payout without another signature or send. The four interrupted races repeat the earlier steps with a delayed contender. The last case holds back responses from the active owner while other processes inspect the current and stale records.
 
 Keep the original wallet reservations and the most advanced matching journal. A process exiting releases the file lock but leaves the reservation intact. The tests assume cooperating local processes using one trusted file per wallet on a local filesystem. Independent devices, deletion or rollback of both stores and clients that call WalletKit directly are outside this model. The reservation is enforced by the test owner. LND has no knowledge of that file.
+
+## Restart Core, LND and the owner during recovery
+
+The [outage tests](../tests/wire/lnd-scb/exit-outages.ts) use separate processes for the owner, Bitcoin Core and the stock LND receiver. The trusted test controller keeps running. The provider is offline. Run the following commands after the setup above.
+
+```sh
+npx mocha --exit tests/unit/lnd-exit-outage.test.ts
+ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts --grep outage-
+```
+
+The owner stops at a specific signing, publication or confirmation step. The controller sends `SIGKILL` to all selected children before waiting for any to exit. When both nodes are down, a new owner must stop. It must also stop after Core returns while LND is still down. The controller compares the full journal and wallet reservation files before and after every outage and checks for extra signing or publication calls.
+
+| Case | What the owner must establish |
+| --- | --- |
+| `outage-restored` | Use the original cancellation checkpoint. After Core reloads the saved mempool, locate the exact close and sweep separately. Observe both without a second send. |
+| `outage-missing` | Use the original unused archive. Drop the close from the local mempool on restart and repeat for the sweep. Two fresh owners must each stop on the unknown result. Only the separate miner can include the original bytes in this test. |
+| `outage-components` | Stop LND with the owner, then Core with the owner. In this cookie-authenticated setup the still-running receiver reports a backend authentication error after Core restarts. Verify that the owner stops, then restart the same receiver and check the next block. |
+| `outage-signature` | Lose the returned close signature before saving it. Even after both nodes return the signing outcome remains unknown. Neither publication is allowed. |
+
+The first two runs interrupt all three processes after saving the sweep signature, after Core accepts each transaction, after recording the close block and after recording the payout. Each restart checks the original funding bytes and block, the chain tip, the LND identity and the canceled channel. The [transaction lookup](../tests/wire/lnd-scb/exit-chain.ts) checks the full signed bytes. A mempool result requires current membership. Once a block is pinned, the owner requires that same block on the active chain.
+
+The miner holds a private test copy of each transaction accepted before the outage. In the missing case the miner includes that copy directly in a block. The owner cannot invoke the miner through its RPC connection. A transaction that never reappears can leave recovery blocked indefinitely. A missing transaction or a newly unspent input does not authorize another signature, send or unlock.
+
+The experiment flushes confirmed chain state and reuses the original data directories. It covers process loss with intact storage. It leaves sudden host power loss, independent backup restoration and database rollback untested.
 
 ## Remaining limits
 

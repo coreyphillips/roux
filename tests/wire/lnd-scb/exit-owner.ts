@@ -23,6 +23,7 @@ export interface IJob {
 	file: string;
 	walletFile: string;
 	raceAt?: Stage;
+	coordinated?: boolean;
 	lnd: Session['lnd'];
 	archive?: string;
 	destination?: string;
@@ -44,6 +45,7 @@ async function run({
 	file,
 	walletFile,
 	raceAt,
+	coordinated,
 	lnd,
 	archive,
 	destination: approvedDestination,
@@ -54,8 +56,14 @@ async function run({
 		process.env.ROUX_LND_EXIT_REGTEST === '1' &&
 			process.env.ROUX_LND_DELAY_REGTEST === '1'
 	);
-	const stop = (point: string): void => {
-		if (interrupt === point) process.kill(process.pid, 'SIGKILL');
+	const stop = async (point: string): Promise<void> => {
+		if (interrupt !== point) return;
+		if (coordinated) {
+			// Park here until the test parent kills all selected processes.
+			await call('outage', [point]);
+			assert.fail('Unexpected response to outage');
+		}
+		process.kill(process.pid, 'SIGKILL');
 	};
 	const storage = new FileStorage(file);
 	const attempts = listLndRegtestFundingAttempts(storage);
@@ -107,7 +115,7 @@ async function run({
 		const commit = journal.prepare(stage, data);
 		if (stage === raceAt) await call('contend', [stage]);
 		commit();
-		stop(stage);
+		await stop(stage);
 	};
 	const step = journal.record?.stage;
 	assert(
@@ -148,7 +156,7 @@ async function run({
 				);
 				unchanged();
 				const answer = await call<string>('signPsbt', [packet]);
-				stop('reply-' + role);
+				await stop('reply-' + role);
 				await advance(role === 'sweep' ? 'sweep-signed' : 'close-signed', {
 					[role]: { packet, answer }
 				});

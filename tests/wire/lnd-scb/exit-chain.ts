@@ -68,12 +68,52 @@ export async function checkTip(
 	return tip;
 }
 
+// The saved witness, mempool membership and active block are separate
+// evidence. A node restart can remove one without changing the txid.
+export async function locateRecoveryTransaction(
+	core: Session['core'],
+	tx: Transaction,
+	tip: IBlock,
+	pin?: IBlock
+): Promise<IBlock | undefined> {
+	const row = await core.rpc<ISeen | null>('getrawtransaction', [
+		tx.getId(),
+		1
+	]);
+	assert(row, 'Missing recovery transaction');
+	assert(row.hex === tx.toHex(), 'Different recovery transaction');
+	if (row.blockhash === undefined) {
+		const ids = await core.rpc<string[]>('getrawmempool');
+		assert(
+			!pin &&
+				(row.confirmations === undefined || row.confirmations === 0) &&
+				Array.isArray(ids) &&
+				ids.includes(tx.getId()),
+			'Missing recovery transaction'
+		);
+		return;
+	}
+	const depth = row.confirmations;
+	assert(
+		depth && Number.isSafeInteger(depth) && depth > 0 && depth <= tip.height,
+		'Invalid recovery depth'
+	);
+	const block = { height: tip.height - depth + 1, hash: row.blockhash };
+	assert.equal(
+		await core.rpc('getblockhash', [block.height]),
+		block.hash,
+		'Stale recovery transaction'
+	);
+	if (pin) assert.deepEqual(block, pin, 'Displaced transaction');
+	return block;
+}
+
 export async function reconcileExit(
 	journal: ExitJournal,
 	session: Session,
 	fundingHex: string,
 	publish: Publish,
-	stop: (step: string) => void,
+	stop: (step: string) => Promise<void>,
 	write: Advance,
 	unchanged: () => void
 ): Promise<Observed> {
@@ -131,32 +171,8 @@ export async function reconcileExit(
 			);
 		return item;
 	};
-	const seen = async (
-		tx: Transaction,
-		pin?: IBlock
-	): Promise<IBlock | undefined> => {
-		const row = await core.rpc<ISeen>('getrawtransaction', [tx.getId(), 1]);
-		assert(row && row.hex === tx.toHex(), 'Different recovery transaction');
-		if (!row.blockhash) {
-			assert(
-				!pin &&
-					!row.confirmations &&
-					(await core.rpc<string[]>('getrawmempool')).includes(tx.getId()),
-				'Missing recovery transaction'
-			);
-			return;
-		}
-		const depth = row.confirmations;
-		assert(depth && Number.isSafeInteger(depth) && depth > 0);
-		const block = { height: tip.height - depth + 1, hash: row.blockhash };
-		assert.equal(
-			await core.rpc('getblockhash', [block.height]),
-			block.hash,
-			'Stale recovery transaction'
-		);
-		if (pin) assert.deepEqual(block, pin, 'Displaced transaction');
-		return block;
-	};
+	const seen = (tx: Transaction, pin?: IBlock): Promise<IBlock | undefined> =>
+		locateRecoveryTransaction(core, tx, tip, pin);
 	const advance: Advance = async (next, fields) => {
 		await fresh();
 		await write(next, fields);
@@ -177,7 +193,7 @@ export async function reconcileExit(
 		await advance(kind === 'close' ? 'publishing-close' : 'publishing-sweep');
 		await fresh();
 		assert.equal(await publish(tx.toHex()), tx.getId());
-		stop('sent-' + kind);
+		await stop('sent-' + kind);
 		await seen(tx);
 		await fresh();
 	};
@@ -209,10 +225,10 @@ export async function reconcileExit(
 		if (depth < pair.delay) {
 			await allowed(sweep, false);
 			await fresh();
-			stop('immature');
+			await stop('immature');
 			return 'immature';
 		}
-		stop('mature');
+		await stop('mature');
 		await send(sweep, 'sweep');
 		return 'sweep-mempool';
 	}

@@ -1,4 +1,4 @@
-/** Kill the recovery owner but keep the original Core and LND alive. */
+/** Exercise recovery using only the disposable owner, Core and LND. */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -12,6 +12,7 @@ import {
 import { openingOptions, Session } from './lnd-scb/session';
 import { lock, owner, persist } from './lnd-scb/owner-process';
 import { exitProcess, IFixture } from './lnd-scb/exit-process';
+import { exerciseOutages, outages } from './lnd-scb/exit-outages';
 import { exerciseRaces, races } from './lnd-scb/exit-races';
 
 describe('Recover interrupted unilateral closes on stock LND', function () {
@@ -23,7 +24,8 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 		'lost-close',
 		'before-close-send',
 		'before-sweep-send',
-		...races
+		...races,
+		...outages
 	] as const) {
 		it('restarts with ' + mode, async function () {
 			if (
@@ -37,7 +39,10 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 			const root = mkdtempSync(join(tmpdir(), 'roux-exit-'));
 			const file = join(root, 'ledger.json');
 			const requestId = randomBytes(32).toString('hex');
-			const checkpoint = mode === 'checkpoint' || mode === 'race-copies';
+			const checkpoint =
+				mode === 'checkpoint' ||
+				mode === 'race-copies' ||
+				mode === 'outage-restored';
 			const effects: string[] = [];
 			let session: Session;
 			const selfFund = async (event: Session): Promise<string | null> => {
@@ -67,6 +72,12 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 			};
 			let done = false;
 			const crashExit = async (fixture: IFixture): Promise<void> => {
+				const outage = outages.find((candidate) => candidate === mode);
+				if (outage) {
+					await exerciseOutages(outage, file, session, fixture);
+					done = true;
+					return;
+				}
 				const race = races.find((candidate) => candidate === mode);
 				if (race) {
 					await exerciseRaces(race, file, session, fixture);

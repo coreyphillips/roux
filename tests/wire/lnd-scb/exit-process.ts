@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
 import type { Stage } from './exit-journal';
+import { once } from 'node:events';
 import { fork } from 'node:child_process';
 import { join } from 'node:path';
 import type { IJob } from './exit-owner';
 import type { Session } from './session';
 import type { Observed } from './exit-chain';
 
+interface IOutage {
+	scope: 'core' | 'lnd' | 'both';
+	mempool: 'empty' | 'restore';
+	stopOwner(): Promise<void>;
+	probe(unavailable: 'core' | 'lnd' | 'backend'): Promise<void>;
+}
 export interface IFixture {
+	outage(plan: IOutage): Promise<void>;
+	includeMissing(kind: 'close' | 'sweep'): Promise<void>;
 	walletFile: string;
 	archive?: string;
 	destination: string;
@@ -40,9 +49,14 @@ export function exitProcess(
 	effects: string[],
 	interrupt?: string,
 	begin = false,
-	race?: { at: Stage; ready: () => Promise<void> }
+	control?:
+		| { at: Stage; ready: () => Promise<void> }
+		| { outage: (stopOwner: IOutage['stopOwner']) => Promise<void> }
 ): Promise<Observed | 'killed'> {
+	const race = control && 'at' in control ? control : undefined;
+	const outage = control && 'outage' in control ? control.outage : undefined;
 	const job: IJob = {
+		coordinated: !!outage,
 		file,
 		walletFile: fixture.walletFile,
 		raceAt: race?.at,
@@ -64,11 +78,15 @@ export function exitProcess(
 		let answer: Observed | undefined;
 		let failure: string | undefined;
 		let paused = false;
+		let cutting = false;
 		child.on('error', reject);
 		child.on('exit', (code, signal) => {
 			clearTimeout(timeout);
 			if (failure) return reject(new Error(failure));
-			if (interrupt && signal === 'SIGKILL') return resolve('killed');
+			if (interrupt && signal === 'SIGKILL') {
+				if (cutting) return; // The outage controller still has to restore the nodes.
+				if (!outage) return resolve('killed');
+			}
 			if (!interrupt && code === 0 && answer) return resolve(answer);
 			reject(
 				new Error(
@@ -88,6 +106,18 @@ export function exitProcess(
 			const { method, params } = message;
 			try {
 				let result: unknown;
+				if (method === 'outage') {
+					assert(outage && interrupt && !cutting);
+					assert.deepEqual(params, [interrupt]);
+					cutting = true;
+					await outage(async () => {
+						const exit = once(child, 'exit');
+						assert(child.kill('SIGKILL'));
+						assert.deepEqual(await exit, [null, 'SIGKILL']);
+					});
+					assert.equal(child.signalCode, 'SIGKILL');
+					return resolve('killed');
+				}
 				if (method === 'contend') {
 					assert(race && !paused);
 					assert.deepEqual(params, [race.at]);

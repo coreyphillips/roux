@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { Transaction } from 'bitcoinjs-lib';
-import { locateRecoveryTransaction } from '../wire/lnd-scb/exit-chain';
+import {
+	checkRecoveryBlock,
+	locateRecoveryTransaction
+} from '../wire/lnd-scb/exit-chain';
 import type { IBlock } from '../wire/lnd-scb/exit-journal';
 
 const tx = new Transaction();
@@ -77,5 +80,106 @@ describe('Recovery observations after a node outage', () => {
 				locate({ ...included, confirmations }),
 				/Invalid recovery depth/
 			);
+	});
+});
+
+describe('Recovery blocks replaced during a joint outage', () => {
+	const active = 'ef'.repeat(32);
+	const competitor = '23'.repeat(32);
+	const prevout = {
+		txid: Buffer.from(tx.ins[0].hash).reverse().toString('hex'),
+		vout: tx.ins[0].index
+	};
+	const close = { role: 'close' as const, block: pin, tx };
+	const payout = { ...close, role: 'payout' as const };
+	function replacement(
+		id: string,
+		coin = prevout,
+		hash = active,
+		best = tip.hash
+	): Parameters<typeof checkRecoveryBlock>[0] {
+		return {
+			rpc: async <T>(method: string, params?: unknown[]): Promise<T> => {
+				switch (method) {
+					case 'getblockhash':
+						assert.deepEqual(params, [pin.height]);
+						return active as T;
+					case 'getblock':
+						assert.deepEqual(params, [active, 2]);
+						return {
+							height: pin.height,
+							hash,
+							tx: [
+								{ txid: tip.hash, vin: [{}] },
+								{ txid: id, vin: [coin] }
+							]
+						} as T;
+					case 'getbestblockhash':
+						return best as T;
+					default:
+						throw new Error('Unexpected recovery RPC: ' + method);
+				}
+			}
+		};
+	}
+	it('keeps a recorded close and payout when the original branch extends', async () => {
+		for (const saved of [close, payout])
+			await checkRecoveryBlock(replacement(competitor), tip, {
+				...saved,
+				block: { ...pin, hash: active }
+			});
+	});
+	it('never accepts the same transaction in a replacement block', async () => {
+		await assert.rejects(
+			checkRecoveryBlock(replacement(tx.getId()), tip, close),
+			/Displaced close block/
+		);
+		await assert.rejects(
+			checkRecoveryBlock(replacement(tx.getId()), tip, payout),
+			/Displaced payout block/
+		);
+	});
+	it('identifies the exact competing spend of a recorded output', async () => {
+		for (const saved of [close, payout])
+			await assert.rejects(
+				checkRecoveryBlock(replacement(competitor), tip, saved),
+				{ message: 'Competing ' + saved.role + ' spend ' + competitor }
+			);
+	});
+	it('distinguishes an unrelated prevout from a competing spend', async () => {
+		for (const coin of [
+			{ ...prevout, vout: 1 },
+			{ ...prevout, txid: active }
+		])
+			await assert.rejects(
+				checkRecoveryBlock(replacement(competitor, coin), tip, close),
+				/Displaced close block/
+			);
+	});
+	it('refuses a shorter chain, inconsistent replacement or changing tip', async () => {
+		await assert.rejects(
+			checkRecoveryBlock(
+				replacement(competitor),
+				{ ...tip, height: pin.height - 1 },
+				payout
+			),
+			/Displaced payout/
+		);
+		await assert.rejects(
+			checkRecoveryBlock(
+				replacement(competitor, prevout, pin.hash),
+				tip,
+				close
+			),
+			/Inconsistent replacement/
+		);
+		await assert.rejects(
+			checkRecoveryBlock(
+				replacement(competitor, prevout, active, active),
+				tip,
+				close
+			),
+			/Changed recovery tip/
+		);
 	});
 });

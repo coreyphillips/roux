@@ -4,7 +4,15 @@ import { readFileSync } from 'node:fs';
 import type { Session } from './session';
 import { exitProcess, IFixture } from './exit-process';
 
+export const forks = [
+	'fork-close',
+	'fork-payout',
+	'fork-peer',
+	'fork-input',
+	'fork-extend'
+] as const;
 export const outages = [
+	...forks,
 	'outage-missing',
 	'outage-restored',
 	'outage-components',
@@ -74,6 +82,65 @@ export async function exerciseOutages(
 		begin = false;
 		console.log({ mode, step, effects: effects.length });
 	};
+
+	if (mode.startsWith('fork-')) {
+		const input = mode === 'fork-input';
+		const payout = mode === 'fork-payout';
+		if (input) await cut('reviewed');
+		else {
+			assert.equal(
+				await exitProcess(file, session, fixture, effects, undefined, true),
+				'close-mempool'
+			);
+			begin = false;
+			await fixture.mine(1);
+			if (payout) {
+				assert.equal(await run(), 'immature');
+				await fixture.mine(143);
+				assert.equal(await run(), 'sweep-mempool');
+				await fixture.mine(1);
+			}
+			await cut(payout ? 'complete' : 'waiting');
+		}
+		const calls = ['signPsbt', 'signPsbt', 'publish'];
+		if (mode === 'fork-extend') {
+			assert.equal(await run(), 'immature');
+			await fixture.mine(142);
+			assert.equal(await run(), 'sweep-mempool');
+			await fixture.mine(1);
+			assert.equal(await run(), 'recovered');
+			assert.deepEqual(effects, [...calls, 'publish']);
+			return;
+		}
+		assert.deepEqual(
+			effects,
+			input ? [] : payout ? [...calls, 'publish'] : calls
+		);
+		const unchanged = snapshot();
+		let reason: RegExp;
+		if (input || mode === 'fork-peer') {
+			// Independently match the owner's reported txid to the only
+			// non-coinbase transaction on the miner's replacement block.
+			const best = await session.core.rpc<number>('getblockcount');
+			const hash = await session.core.rpc<string>('getblockhash', [
+				best - (input ? 6 : 1)
+			]);
+			const { tx } = await session.core.rpc<{ tx: string[] }>('getblock', [
+				hash,
+				1
+			]);
+			assert.equal(tx.length, 2);
+			assert(/^[0-9a-f]{64}$/.test(tx[1]));
+			const subject = input ? 'provider input' : 'close spend';
+			reason = new RegExp('Competing ' + subject + ' ' + tx[1] + '$');
+		} else reason = payout ? /Displaced payout block/ : /Displaced close block/;
+		await assert.rejects(run(), reason);
+		unchanged();
+		await fixture.mine(1);
+		await assert.rejects(run(), reason);
+		unchanged();
+		return;
+	}
 
 	if (mode === 'outage-signature') {
 		await cut('reply-close');

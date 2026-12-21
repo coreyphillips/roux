@@ -34,6 +34,8 @@ interface IMessage {
 const reads = [
 	'getbestblockhash',
 	'getblockhash',
+	'getblock',
+	'gettxspendingprevout',
 	'getblockchaininfo',
 	'gettxout',
 	'getchaintips',

@@ -12,7 +12,7 @@ import {
 import { openingOptions, Session } from './lnd-scb/session';
 import { lock, owner, persist } from './lnd-scb/owner-process';
 import { exitProcess, IFixture } from './lnd-scb/exit-process';
-import { exerciseOutages, outages } from './lnd-scb/exit-outages';
+import { exerciseOutages, outages, forks } from './lnd-scb/exit-outages';
 import { exerciseRaces, races } from './lnd-scb/exit-races';
 
 describe('Recover interrupted unilateral closes on stock LND', function () {
@@ -42,7 +42,8 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 			const checkpoint =
 				mode === 'checkpoint' ||
 				mode === 'race-copies' ||
-				mode === 'outage-restored';
+				mode === 'outage-restored' ||
+				mode === 'fork-payout';
 			const effects: string[] = [];
 			let session: Session;
 			const selfFund = async (event: Session): Promise<string | null> => {
@@ -158,6 +159,7 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 			try {
 				await runExternalFundingRegtest(undefined, {
 					selfFund,
+					recoveryFork: forks.find((item) => item === mode),
 					crashExit,
 					onDelay,
 					...(checkpoint ? { delay: 'after-expiry' } : { deadline: 'after' }),

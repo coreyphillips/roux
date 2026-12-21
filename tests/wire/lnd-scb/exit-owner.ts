@@ -2,6 +2,7 @@
  * connections and never tells this process which transaction to resume. */
 import assert from 'node:assert/strict';
 import { closeSync, openSync } from 'node:fs';
+import { Transaction } from 'bitcoinjs-lib';
 import { FileStorage } from '../../../src/storage';
 import {
 	listLndRegtestFundingAttempts,
@@ -133,13 +134,20 @@ async function run({
 		let calls = 0;
 		// A restart may be several blocks later. Require the original
 		// decision in the active chain and one consistent tip per review.
-		const reviewedTip = await checkTip(session, anchor);
+		const decisionBlock = [
+			{
+				role: 'decision' as const,
+				block: anchor,
+				tx: Transaction.fromHex(saved.hex)
+			}
+		];
+		const reviewedTip = await checkTip(session, decisionBlock);
 		const wallet = {
 			destination,
 			signPsbt: async (packet: string): Promise<string> => {
 				assert(calls < 2);
 				const role = calls++ === 0 ? 'sweep' : 'close';
-				const tip = await checkTip(session, anchor);
+				const tip = await checkTip(session, decisionBlock);
 				assert.deepEqual(tip, reviewedTip, 'Changed signing tip');
 				unchanged();
 				const previous = journal.record?.[role];
@@ -150,7 +158,7 @@ async function run({
 				if (!journal.record) await advance('reviewed');
 				await advance(role === 'sweep' ? 'signing-sweep' : 'signing-close');
 				assert.deepEqual(
-					await checkTip(session, anchor),
+					await checkTip(session, decisionBlock),
 					reviewedTip,
 					'Changed signing tip'
 				);

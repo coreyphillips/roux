@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { address, networks, Transaction } from 'bitcoinjs-lib';
 import type { ILndRegtestFunding } from '../../../src/lnd';
 import { openingEndpoint } from '../../../src/direct-funding/lnd-opening';
+import { findFundingSpends } from '../../../src/direct-funding/lnd-chain';
 import { localInfo } from '../../../src/direct-funding/lnd-recovery';
 import { checkCancellation } from './archived-opening';
 import { Advance, ExitJournal, IBlock } from './exit-journal';
@@ -28,9 +29,71 @@ export type Observed =
 	| 'sweep-mempool'
 	| 'recovered';
 
+interface IPin {
+	role: 'decision' | 'close' | 'payout';
+	block: IBlock;
+	tx: Transaction;
+}
+interface IReplacement {
+	hash: string;
+	height: number;
+	tx: Array<{ txid: string; vin: Array<{ txid?: string; vout?: number }> }>;
+}
+
+// Even the original signed bytes on another branch cannot revive a saved
+// decision. Inspect a replacement only to explain why progress is blocked.
+export async function checkRecoveryBlock(
+	core: Session['core'],
+	tip: IBlock,
+	{ role, block, tx }: IPin
+): Promise<void> {
+	const reason =
+		role === 'decision'
+			? 'Displaced recovery decision'
+			: 'Displaced ' + role + ' block';
+	assert(block.height <= tip.height, reason);
+	const hash = await core.rpc<string>('getblockhash', [block.height]);
+	if (hash === block.hash) return;
+	if (role === 'decision') {
+		const spends = await findFundingSpends(core, tx, tip.height, tip.hash);
+		const conflict = spends.find((item) => item.target !== 'funding');
+		assert.equal(
+			await core.rpc('getbestblockhash'),
+			tip.hash,
+			'Changed recovery tip'
+		);
+		if (conflict)
+			throw new Error(
+				'Competing ' + conflict.target + ' input ' + conflict.txid
+			);
+		throw new Error(reason);
+	}
+	const replacement = await core.rpc<IReplacement>('getblock', [hash, 2]);
+	assert(
+		replacement.hash === hash && replacement.height === block.height,
+		'Inconsistent replacement block'
+	);
+	assert.equal(tx.ins.length, 1);
+	const [input] = tx.ins;
+	const id = Buffer.from(input.hash).reverse().toString('hex');
+	const spender = replacement.tx.find((row) =>
+		row.vin.some((vin) => vin.txid === id && vin.vout === input.index)
+	);
+	assert.equal(
+		await core.rpc('getbestblockhash'),
+		tip.hash,
+		'Changed recovery tip'
+	);
+	if (spender && spender.txid !== tx.getId()) {
+		assert(/^[a-f0-9]{64}$/.test(spender.txid));
+		throw new Error('Competing ' + role + ' spend ' + spender.txid);
+	}
+	throw new Error(reason);
+}
+
 export async function checkTip(
 	session: Session,
-	anchor?: IBlock
+	pins: readonly IPin[] = []
 ): Promise<IBlock> {
 	const { core, lnd, terms } = session;
 	const info = await core.rpc<{
@@ -46,12 +109,7 @@ export async function checkTip(
 			info.initialblockdownload === false
 	);
 	const tip = { hash: info.bestblockhash, height: info.blocks };
-	if (anchor)
-		assert(
-			anchor.height <= tip.height &&
-				(await core.rpc('getblockhash', [anchor.height])) === anchor.hash,
-			'Displaced recovery decision'
-		);
+	for (const pin of pins) await checkRecoveryBlock(core, tip, pin);
 	const tips =
 		await core.rpc<{ status: string; hash: string }[]>('getchaintips');
 	assert(
@@ -121,10 +179,15 @@ export async function reconcileExit(
 	const record = journal.record;
 	assert(record?.pair);
 	const { pair, stage, anchor } = record;
-	const tip = await checkTip(session, anchor);
 	const funding = Transaction.fromHex(fundingHex);
 	const close = Transaction.fromHex(pair.closeHex);
 	const sweep = Transaction.fromHex(pair.sweepHex);
+	const pins: IPin[] = [{ role: 'decision', block: anchor, tx: funding }];
+	if (record.inclusion)
+		pins.push({ role: 'close', block: record.inclusion, tx: close });
+	if (record.payout)
+		pins.push({ role: 'payout', block: record.payout, tx: sweep });
+	const tip = await checkTip(session, pins);
 	const payout = sweep.ins[0].index;
 	assert(
 		close.ins.length === 1 &&

@@ -45,7 +45,8 @@ describe('Recover interrupted unilateral closes on stock LND', function () {
 				mode === 'outage-restored' ||
 				mode === 'fork-payout' ||
 				mode === 'fork-deep-payout' ||
-				mode === 'fork-resume-payout';
+				mode === 'fork-resume-payout' ||
+				mode === 'fork-prune-payout';
 			const effects: string[] = [];
 			let session: Session;
 			const selfFund = async (event: Session): Promise<string | null> => {

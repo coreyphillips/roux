@@ -9,11 +9,12 @@ import {
 } from '../../../src/lnd';
 import type { Session } from './session';
 import { exitProcess, IFixture } from './exit-process';
-
+import { exercisePrunedScan, prunedCases } from './exit-prune';
 import { exerciseRescan, resumable } from './exit-rescan';
 
 export const forks = [
 	...resumable,
+	...prunedCases,
 	'fork-close',
 	'fork-payout',
 	'fork-peer',
@@ -99,16 +100,19 @@ export async function exerciseOutages(
 
 	if (mode.startsWith('fork-')) {
 		const deep = mode.startsWith('fork-deep-');
+		const prune = prunedCases.find((item) => item === mode);
 		const resume = resumable.find((item) => item === mode);
 		const input =
 			mode === 'fork-input' ||
 			mode === 'fork-deep-payer' ||
 			mode === 'fork-deep-provider' ||
-			mode === 'fork-resume-provider';
+			mode === 'fork-resume-provider' ||
+			mode === 'fork-prune-provider';
 		const payout =
 			mode === 'fork-payout' ||
 			mode === 'fork-deep-payout' ||
-			mode === 'fork-resume-payout';
+			mode === 'fork-resume-payout' ||
+			mode === 'fork-prune-payout';
 		const status = (
 			prior?: ILndRegtestRecoveryStatus
 		): Promise<ILndRegtestRecoveryStatus> => {
@@ -124,11 +128,11 @@ export async function exerciseOutages(
 		};
 		let prior: ILndRegtestRecoveryStatus | undefined;
 		if (input) {
-			if (deep || resume) {
-				if (resume) await fixture.mine(200);
-				await fixture.mine(resume ? 100 : 18);
+			if (deep || resume || prune) {
+				if (!deep) await fixture.mine(200);
+				await fixture.mine(deep ? 18 : 100);
 				prior = await status();
-				assert.equal(prior.confirmations, resume ? 306 : 24);
+				assert.equal(prior.confirmations, deep ? 24 : 306);
 			}
 			await cut('reviewed');
 		} else {
@@ -145,7 +149,7 @@ export async function exerciseOutages(
 				await fixture.mine(1);
 			}
 			if (deep) await fixture.mine(23);
-			if (resume) {
+			if (resume || prune) {
 				await fixture.mine(200);
 				await fixture.mine(105);
 			}
@@ -166,6 +170,16 @@ export async function exerciseOutages(
 			input ? [] : payout ? [...calls, 'publish'] : calls
 		);
 		const unchanged = snapshot();
+		if (prune)
+			return exercisePrunedScan(
+				prune,
+				file,
+				session,
+				fixture,
+				effects,
+				unchanged,
+				prior
+			);
 		if (resume)
 			return exerciseRescan(
 				resume,

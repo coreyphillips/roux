@@ -84,6 +84,10 @@ export async function checkRecoveryBlock(
 				tip
 		  )
 		: await findOutpointSpends(core, points, tip, block);
+	if (!Array.isArray(spends) && spends.missingBlock) {
+		const { height, hash } = spends.missingBlock;
+		throw new Error('Missing block ' + height + ' ' + hash);
+	}
 	if (!Array.isArray(spends))
 		throw new Error(
 			[
@@ -121,9 +125,11 @@ export async function checkTip(
 		bestblockhash: string;
 		blocks: number;
 	}>('getblockchaininfo');
+	if (!session.scan && info.pruned)
+		throw new Error('Pruned recovery requires a read-only scan');
 	assert(
 		info.chain === 'regtest' &&
-			info.pruned === false &&
+			typeof info.pruned === 'boolean' &&
 			info.initialblockdownload === false
 	);
 	const tip = { hash: info.bestblockhash, height: info.blocks };

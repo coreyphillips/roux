@@ -8,6 +8,7 @@ import {
 	MemoryStorage,
 	WalletDataConflict
 } from '../../src/storage';
+import { BitcoinCoreRpcError } from '../../src/swaps/bitcoin-core-chain';
 import { resumeOutpointScan } from '../../src/direct-funding/lnd-rescan';
 
 const id = (n: number): string => n.toString(16).padStart(64, '0');
@@ -26,6 +27,8 @@ const initial = {
 	movedAt: 0,
 	spend: 105,
 	missing: 0,
+	pruned: 0,
+	badHeader: false,
 	broken: 0,
 	mempool: false
 };
@@ -52,6 +55,14 @@ function history(height = 407): {
 	});
 	const rpc = async <T>(method: string, params: unknown[] = []): Promise<T> => {
 		switch (method) {
+			case 'getblockchaininfo':
+				return {
+					chain: 'regtest',
+					pruned: true,
+					initialblockdownload: false,
+					blocks: state.height,
+					bestblockhash: tip().hash
+				} as T;
 			case 'getbestblockhash':
 				return (
 					++state.checks === state.changeAt ? id(88888) : tip().hash
@@ -62,6 +73,15 @@ function history(height = 407): {
 				return active(h) as T;
 			}
 			case 'getblockheader': {
+				if (state.pruned && params[0] === active(state.pruned)) {
+					return {
+						height: state.pruned,
+						hash: params[0],
+						previousblockhash: state.badHeader
+							? id(1)
+							: active(state.pruned - 1)
+					} as T;
+				}
 				const h = parseInt(String(params[0]), 16) - 10000;
 				state.headers.push(h);
 				assert(h > shared);
@@ -75,6 +95,12 @@ function history(height = 407): {
 				const h = parseInt(String(params[0]), 16) - state.offset;
 				assert.deepEqual(params, [active(h), 2]);
 				state.blocks.push(h);
+				if (h === state.pruned)
+					throw new BitcoinCoreRpcError(
+						'getblock',
+						-1,
+						'Block not available (pruned data)'
+					);
 				if (h === state.missing) throw new Error('Missing block');
 				const tx =
 					h === state.spend
@@ -188,6 +214,63 @@ describe('Resuming a displaced stock LND observation', () => {
 		}
 		const resumed = await read(store());
 		assert(!Array.isArray(resumed) && resumed.cursorHeight === 214);
+	});
+	it('saves only the contiguous prefix through repeated gaps and lost replies', async () => {
+		const { read, state } = history(130);
+		const observation = { height: 110, hash: original(110) };
+		const resume = (): ReturnType<typeof read> => read(store(), observation);
+		state.pruned = 101;
+		const gap = await resume();
+		assert(!Array.isArray(gap));
+		assert.deepEqual(gap.missingBlock, { height: 101, hash: id(101) });
+		assert.equal(gap.cursorHeight, 100);
+		assert.deepEqual(await resume(), gap);
+		state.pruned = 108;
+		const partial = await resume();
+		assert(
+			!Array.isArray(partial) && !('spends' in partial) && !('hits' in partial)
+		);
+		assert.equal(partial.cursorHeight, 107);
+		assert.deepEqual(partial.missingBlock, { height: 108, hash: id(108) });
+		assert.deepEqual(await resume(), partial);
+		// Previously verified history can be pruned again after restart.
+		state.pruned = 105;
+		assert.deepEqual(await resume(), [
+			{ index: 0, txid: id(9000), confirmations: 26 }
+		]);
+		assert.equal(state.blocks.filter((h) => h === 105).length, 1);
+	});
+	it('discards partial spend evidence when a replacement supersedes a missing block', async () => {
+		const { read, state } = history(130);
+		const observation = { height: 110, hash: original(110) };
+		state.pruned = 108;
+		const gap = await read(store(), observation);
+		assert(!Array.isArray(gap) && gap.missingBlock);
+		state.offset = 1000;
+		state.spend = 120;
+		const changed = await read(store(), observation);
+		assert(!Array.isArray(changed) && changed.restarted);
+		assert.deepEqual(changed.missingBlock, { height: 108, hash: id(1108) });
+		state.pruned = 0;
+		assert.deepEqual(await read(store(), observation), [
+			{ index: 0, txid: id(10000), confirmations: 11 }
+		]);
+	});
+	it('never checkpoints a gap with an inconsistent header or changing view', async () => {
+		const { read, state } = history(130);
+		const resume = (): ReturnType<typeof read> =>
+			read(store(), { height: 110, hash: original(110) });
+		state.pruned = 110;
+		state.badHeader = true;
+		await assert.rejects(resume(), /Inconsistent pruned block header/);
+		state.badHeader = false;
+		state.movedAt = state.polls + 2;
+		await assert.rejects(resume(), /changed during review/);
+		state.changeAt = state.checks + 1;
+		await assert.rejects(resume(), /Changed recovery tip/);
+		const result = await resume();
+		assert(!Array.isArray(result) && result.cursorHeight === 109);
+		assert.equal(state.blocks.filter((h) => h === 101).length, 4);
 	});
 	it('never advances a cursor on an unavailable block or a broken parent', async () => {
 		const { read, state } = history();

@@ -130,4 +130,5 @@ export type {
 
 export type { ILndFundingSpend } from './direct-funding/lnd-chain';
 
+export { requestLndRegtestScanBlock } from './direct-funding/lnd-history';
 export type { ILndRegtestScanPending } from './direct-funding/lnd-rescan';

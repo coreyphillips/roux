@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { isPrunedBlock } from '../../../src/direct-funding/lnd-history';
 import type { Stage } from './exit-journal';
 import { once } from 'node:events';
 import { fork } from 'node:child_process';
@@ -24,6 +25,12 @@ export interface IFixture {
 	mine(count: number): Promise<void>;
 	replace(height: number): Promise<void>;
 	changeBranch?(): Promise<void>;
+	history?: {
+		prune(): Promise<void>;
+		connect(): Promise<number>;
+		disconnect(): Promise<void>;
+		restart(): Promise<void>;
+	};
 }
 
 interface IMessage {
@@ -139,6 +146,10 @@ export function exitProcess(
 				}
 				child.send({ result });
 			} catch (error) {
+				if (job.rescan && method === 'getblock' && isPrunedBlock(error)) {
+					child.send({ pruned: true });
+					return;
+				}
 				reject(error);
 				child.kill('SIGKILL');
 			}

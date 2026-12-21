@@ -11,6 +11,7 @@ import {
 	ISpend,
 	mempoolSpenders
 } from './lnd-chain';
+import { isPrunedBlock, verifyPrunedBlock } from './lnd-history';
 
 const batchSize = 96;
 export interface ILndRegtestScanPending {
@@ -20,6 +21,8 @@ export interface ILndRegtestScanPending {
 	height: number;
 	tip: string;
 	restarted: boolean;
+	/** First unverified block. A scheduled request never advances the cursor. */
+	missingBlock?: IChainBlock;
 }
 
 interface IHit {
@@ -169,15 +172,29 @@ export async function resumeOutpointScan(
 		};
 		remaining--;
 	}
+	let missingBlock: IChainBlock | undefined;
 	while (data.ancestor && data.cursor.height < tip.height && remaining > 0) {
 		const height = data.cursor.height + 1;
 		const current = await activeHash(height);
-		const { parent, found } = await blockSpenders(
-			core,
-			points,
-			current,
-			height
-		);
+		let block;
+		try {
+			block = await blockSpenders(core, points, current, height);
+		} catch (error) {
+			if (!isPrunedBlock(error)) throw error;
+			missingBlock = { height, hash: current };
+			await verifyPrunedBlock(core, tip, missingBlock);
+			const header = await core.rpc<
+				IChainBlock & { previousblockhash: string }
+			>('getblockheader', [current]);
+			if (
+				header.hash !== current ||
+				header.height !== height ||
+				header.previousblockhash !== data.cursor.hash
+			)
+				throw new Error('Inconsistent pruned block header');
+			break;
+		}
+		const { parent, found } = block;
 		if (
 			parent !== data.cursor.hash ||
 			(height === data.ancestor.height && current !== data.ancestor.hash)
@@ -221,7 +238,8 @@ export async function resumeOutpointScan(
 			cursorHeight: data.cursor.height,
 			height: tip.height,
 			tip: tip.hash,
-			restarted
+			restarted,
+			...(missingBlock ? { missingBlock } : {})
 		};
 	for (const { index, txid, height } of data.hits.slice().reverse())
 		spends.push({ index, txid, confirmations: tip.height - height + 1 });

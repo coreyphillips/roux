@@ -2,6 +2,7 @@
  * connections and never tells this process which transaction to resume. */
 import assert from 'node:assert/strict';
 import { closeSync, openSync } from 'node:fs';
+import { BitcoinCoreRpcError } from '../../../src/swaps/bitcoin-core-chain';
 import { Transaction } from 'bitcoinjs-lib';
 import { FileStorage, IWalletChange } from '../../../src/storage';
 import {
@@ -35,10 +36,21 @@ export interface IJob {
 
 function call<T>(method: string, params: unknown[] = []): Promise<T> {
 	return new Promise((resolve, reject) => {
-		process.once('message', (reply: { result: T; failed?: boolean }) => {
-			if (reply.failed) reject(new Error('Regtest RPC failed: ' + method));
-			else resolve(reply.result);
-		});
+		process.once(
+			'message',
+			(reply: { result: T; failed?: boolean; pruned?: boolean }) => {
+				if (reply.pruned)
+					return reject(
+						new BitcoinCoreRpcError(
+							method,
+							-1,
+							'Block not available (pruned data)'
+						)
+					);
+				if (reply.failed) reject(new Error('Regtest RPC failed: ' + method));
+				else resolve(reply.result);
+			}
+		);
 		process.send!({ method, params });
 	});
 }

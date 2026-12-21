@@ -27,7 +27,7 @@ export interface IFixture {
 	changeBranch?(): Promise<void>;
 	history?: {
 		prune(): Promise<void>;
-		connect(): Promise<number>;
+		connect(backupFirst?: boolean): Promise<number>;
 		disconnect(): Promise<void>;
 		restart(): Promise<void>;
 		pausePrimary?(): () => void;

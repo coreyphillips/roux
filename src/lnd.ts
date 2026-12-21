@@ -140,4 +140,13 @@ export {
 	getLndRegtestScanSources,
 	requestLndRegtestScanBlock
 } from './direct-funding/lnd-history';
+export type {
+	ILndRegtestHistorySource,
+	LndRegtestBlockReview,
+	LndRegtestSharedDelivery
+} from './direct-funding/lnd-shared-history';
+export {
+	reviewLndRegtestBlockTransfer,
+	requestSharedLndRegtestBlock
+} from './direct-funding/lnd-shared-history';
 export type { ILndRegtestScanPending } from './direct-funding/lnd-rescan';

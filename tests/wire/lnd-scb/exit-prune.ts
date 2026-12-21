@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FileStorage } from '../../../src/storage';
 import { BitcoinCoreRpcError } from '../../../src/swaps/bitcoin-core-chain';
+import { exerciseSharedDelivery } from './exit-history-shared';
 import { isPrunedBlock } from '../../../src/direct-funding/lnd-history';
 import {
 	ILndRegtestRecoveryStatus,
@@ -26,7 +27,9 @@ export const prunedCases = [
 	'fork-prune-switch-provider',
 	'fork-prune-switch-payout',
 	'fork-prune-stall-provider',
-	'fork-prune-stall-payout'
+	'fork-prune-stall-payout',
+	'fork-prune-shared-provider',
+	'fork-prune-shared-payout'
 ] as const;
 
 // The paired fixture uses bitcoin-cli. Reproduce the SDK's JSON-RPC error
@@ -68,6 +71,7 @@ export async function exercisePrunedScan(
 	const core = client(session.core);
 	const provider = mode.endsWith('-provider');
 	const switching = mode.startsWith('fork-prune-switch-');
+	const shared = mode.startsWith('fork-prune-shared-');
 	const stalling = mode.startsWith('fork-prune-stall-');
 	assert.equal(!!prior, provider);
 	const first = (await core.rpc<number>('getblockcount')) - 306;
@@ -197,14 +201,16 @@ export async function exercisePrunedScan(
 		await fetch(first + 3, ids[0]);
 		await fetch(first + 4, ids[1]);
 	} else await fetch(at);
-	await source.disconnect();
-	await assert.rejects(
-		requestLndRegtestScanBlock(core, gap, peer),
-		/Peer does not exist/
-	);
+	if (!shared) {
+		await source.disconnect();
+		await assert.rejects(
+			requestLndRegtestScanBlock(core, gap, peer),
+			/Peer does not exist/
+		);
+	}
 	await missing(first);
 	assert.deepEqual(readFileSync(path), initial);
-	peer = await source.connect();
+	if (!shared) peer = await source.connect();
 	if (stalling) {
 		assert(source.pausePrimary);
 		await lateBeforeSwitch(core, gap, peer, source.pausePrimary, wait);
@@ -227,7 +233,26 @@ export async function exercisePrunedScan(
 	const partial = readFileSync(path);
 	let resume: number;
 	let interrupted: ILndRegtestScanPending;
-	if (stalling) {
+	if (shared) {
+		await exerciseSharedDelivery(
+			core,
+			next,
+			peer,
+			source,
+			file + '.transfers',
+			provider,
+			async () => {
+				await missing(first + 7);
+				assert.deepEqual(readFileSync(path), partial);
+			},
+			wait
+		);
+		assert.deepEqual(readFileSync(path), partial);
+		unchanged();
+		await source.disconnect();
+		resume = first + 8;
+		interrupted = await missing(resume);
+	} else if (stalling) {
 		assert(source.pausePrimary);
 		await interruptDelivery(
 			core,

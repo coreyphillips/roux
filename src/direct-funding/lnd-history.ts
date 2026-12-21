@@ -45,7 +45,7 @@ async function checkTip(core: Core, tip: string): Promise<void> {
 
 // Read the exact gap again. The tip and hash must still match even when
 // only a recent part of the branch was replaced.
-async function missing(
+export async function missing(
 	core: Core,
 	scan: ILndRegtestScanPending
 ): Promise<IChainBlock | undefined> {
@@ -91,12 +91,23 @@ export async function getLndRegtestScanSources(
 	scan: ILndRegtestScanPending,
 	peerIds: readonly number[]
 ): Promise<LndRegtestScanSources> {
+	return scanSources(core, scan, peerIds);
+}
+
+async function scanSources(
+	core: Core,
+	scan: ILndRegtestScanPending,
+	peerIds: readonly number[],
+	sessionId?: string
+): Promise<LndRegtestScanSources> {
 	const ids = [...new Set(peerIds)];
 	if (!ids.every(validId)) throw new Error('Expected local peer IDs');
 	const { tip } = scan;
 	if (!(await missing(core, scan))) return { state: 'available' };
 	const peers =
-		await core.rpc<{ id: number; version: number }[]>('getpeerinfo');
+		await core.rpc<{ id: number; version: number; session_id?: string }[]>(
+			'getpeerinfo'
+		);
 	const live = new Set<number>();
 	for (const peer of peers) {
 		if (
@@ -105,7 +116,11 @@ export async function getLndRegtestScanSources(
 			peer.version < 0
 		)
 			throw new Error('Invalid history peer');
-		if (peer.version > 0) live.add(peer.id);
+		if (
+			peer.version > 0 &&
+			(sessionId === undefined || sessionId === peer.session_id)
+		)
+			live.add(peer.id);
 	}
 	await checkTip(core, tip);
 	const connected = ids.filter((id) => live.has(id));
@@ -158,12 +173,13 @@ export interface ILndRegtestBlockTransfer {
 
 // Only this invocation sees its RPC reply. An earlier peer can still
 // deliver a block after the owner has requested it from a different peer.
-async function waitForBlock(
+export async function waitForBlock(
 	core: Core,
 	gap: ILndRegtestScanPending,
 	block: IChainBlock,
 	peerId: number,
-	waitMs: number
+	waitMs: number,
+	pinned?: { sender: Core; sessionId: string }
 ): Promise<LndRegtestBlockDelivery> {
 	const deadline = performance.now() + waitMs;
 	const reply: { acknowledged: boolean; error?: unknown } = {
@@ -171,7 +187,7 @@ async function waitForBlock(
 	};
 	// Keep checking local data even if the scheduling reply is delayed.
 	// Both handlers are attached before polling, including for late errors.
-	void schedule(core, block, peerId).then(
+	void schedule(pinned?.sender ?? core, block, peerId).then(
 		() => {
 			reply.acknowledged = true;
 		},
@@ -180,7 +196,7 @@ async function waitForBlock(
 		}
 	);
 	for (;;) {
-		const current = await getLndRegtestScanSources(core, gap, [peerId]);
+		const current = await scanSources(core, gap, [peerId], pinned?.sessionId);
 		if ('error' in reply) {
 			const { error } = reply;
 			// A prior delivery can race the final check before submission.
@@ -199,6 +215,11 @@ async function waitForBlock(
 		if (remaining <= 0) return reply.acknowledged ? 'stalled' : 'no-reply';
 		await sleep(Math.min(250, remaining));
 	}
+}
+
+export function checkBlockWait(waitMs: number): void {
+	if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 2147483647)
+		throw new Error('Invalid block wait');
 }
 
 /** One gap on one Core connection. Each call explicitly selects one peer.
@@ -220,8 +241,7 @@ export function createLndRegtestBlockTransfer(
 	return {
 		async request(peerId, waitMs): Promise<LndRegtestBlockDelivery> {
 			if (!selected.has(peerId)) throw new Error('Unselected history peer');
-			if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 2147483647)
-				throw new Error('Invalid block wait');
+			checkBlockWait(waitMs);
 			if (busy) throw new Error('Block request in progress');
 			busy = true;
 			try {

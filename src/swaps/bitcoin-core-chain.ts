@@ -26,6 +26,11 @@ export interface IBitcoinCoreChainOptions {
 	log?: RouxLog;
 }
 
+interface IRpcConnection {
+	agent: http.Agent;
+	socket?: import('net').Socket;
+}
+
 interface IRpcError {
 	code: number;
 	message: string;
@@ -57,11 +62,39 @@ export class BitcoinCoreChain implements ISwapChain {
 	}
 
 	rpc<T>(method: string, params: unknown[] = []): Promise<T> {
+		return this.request<T>(method, params);
+	}
+
+	/** Sequential local calls that must reach the same Core process. Refuse
+	 * a replacement socket before writing the next HTTP request. */
+	async withRpcConnection<T>(
+		run: (core: Pick<BitcoinCoreChain, 'rpc'>) => Promise<T>
+	): Promise<T> {
+		const Agent = this.options.https ? https.Agent : http.Agent;
+		const connection: IRpcConnection = {
+			agent: new Agent({ keepAlive: true, maxSockets: 1 })
+		};
+		try {
+			return await run({
+				rpc: <R>(method: string, params: unknown[] = []): Promise<R> =>
+					this.request<R>(method, params, connection)
+			});
+		} finally {
+			connection.agent.destroy();
+		}
+	}
+
+	private request<T>(
+		method: string,
+		params: unknown[],
+		connection?: IRpcConnection
+	): Promise<T> {
 		const o = this.options;
 		return new Promise<T>((resolve, reject) => {
 			const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
 			const req = (o.https ? https : http).request(
 				{
+					agent: connection?.agent,
 					hostname: o.host,
 					port: o.port,
 					path: o.wallet ? `/wallet/${encodeURIComponent(o.wallet)}` : '/',
@@ -105,7 +138,16 @@ export class BitcoinCoreChain implements ISwapChain {
 				req.destroy(new Error(`${method}: RPC timeout`))
 			);
 			req.on('error', reject);
-			req.end(body);
+			if (!connection) req.end(body);
+			else
+				req.once('socket', (socket) => {
+					if (connection.socket && socket !== connection.socket) {
+						req.destroy(new Error('Core RPC connection changed'));
+						return;
+					}
+					connection.socket = socket;
+					req.end(body);
+				});
 		});
 	}
 

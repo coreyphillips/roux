@@ -29,7 +29,9 @@ export const prunedCases = [
 	'fork-prune-stall-provider',
 	'fork-prune-stall-payout',
 	'fork-prune-shared-provider',
-	'fork-prune-shared-payout'
+	'fork-prune-shared-payout',
+	'fork-prune-shared-restore-provider',
+	'fork-prune-shared-restore-payout'
 ] as const;
 
 // The paired fixture uses bitcoin-cli. Reproduce the SDK's JSON-RPC error
@@ -241,6 +243,7 @@ export async function exercisePrunedScan(
 			source,
 			file + '.transfers',
 			provider,
+			mode.startsWith('fork-prune-shared-restore-'),
 			async () => {
 				await missing(first + 7);
 				assert.deepEqual(readFileSync(path), partial);

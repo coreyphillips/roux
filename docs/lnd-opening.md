@@ -4,7 +4,7 @@ Use a separate Bitcoin Core wallet and LND under the same owner's control. Beign
 
 This is an opt-in regtest experiment. It needs two confirmed P2WPKH coins and one channel output with no change. It has no service fee. The provider and owner exchange test data locally. The interruption tests run the owner or provider in a separate process. There is no live order service.
 
-## Reproduce the 86 regtest cases
+## Reproduce the 88 regtest cases
 
 Use sibling checkouts of [Beignet #2281](https://github.com/coreyphillips/beignet/pull/2281) and [Roux #10](https://github.com/coreyphillips/roux/pull/10). Build Beignet first, including its optional `better-sqlite3` native binding for the provider store. Put `bitcoind`, `bitcoin-cli`, `lnd` and `lncli` on PATH. The test ran with Bitcoin Core 30.99 and stock LND v0.21.0-beta built with WalletKit and router RPCs. Set `LND_SOURCE` to the absolute path of a trusted, unmodified LND v0.21.0-beta Go source tree with its module dependencies available. Run these commands in Roux. The live tests use two local readers built against that tree. The history and interrupted recovery suites need the second reader. The unit tests need no Go toolchain.
 
@@ -28,7 +28,7 @@ ROUX_LND_DELAY_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-histor
 ROUX_LND_DELAY_REGTEST=1 ROUX_LND_EXIT_REGTEST=1 npx mocha --exit --forbid-pending tests/wire/lnd-exit-regtest.test.ts
 ```
 
-Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and twenty-one cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
+Use a POSIX host with a local filesystem that supports syncing files and directories. Allow several minutes for each delayed case. The first three suites cover ten cases. The fourth suite covers eleven owner interruptions and five races. Append `--grep races` to the fourth command to run just the races. The fifth suite covers ten provider interruptions. The sixth suite covers seven deadline cases. The seventh suite covers five archive cases. The last suite covers six owner interruptions, seven concurrent recoveries, four node outages and twenty-three cases with a second miner. Append `--grep race-`, `--grep outage-` or `--grep fork-` to the last command to select a group. Run the long suites separately to reduce disk contention. The tests use disposable wallets, nodes and a local ledger. The payer selects 101,000 sats including a 1,000 sat miner fee. The provider contributes 50,000 sats. The sole output funds a 150,000 sat channel. The starting balance is 100,000 sats with a 1,500 sat reserve.
 
 | Case | What to check |
 | --- | --- |
@@ -306,6 +306,8 @@ The wait in milliseconds starts at submission. Local inspection calls use the RP
 
 Use the shared helpers for every requester. Give all of them the **same private local directory per Core node** on a POSIX filesystem with durable writes and SQLite locking. Keep the directory separate from the scan, the wallet and the funding ledger. Use Node with `node:sqlite` and connect `BitcoinCoreChain` directly to your local Core RPC endpoint. A proxy that can switch backends breaks the connection guarantee.
 
+For a **new installation only**, call `initializeLndRegtestHistory(directory)` from `roux/lnd` once, separately from startup. Both `directory` and its sibling `directory + '.roux-history'` must be absent under an existing private parent. The sibling holds the authoritative record and the locks. Keep it outside any restore of the working directory. Use the same path in every process. Review and submission never initialize a missing installation.
+
 ```ts
 import { reviewLndRegtestBlockTransfer, requestSharedLndRegtestBlock } from 'roux/lnd';
 
@@ -329,13 +331,20 @@ Review is read-only. It lists connected peers with [v2 session IDs](https://bitc
 
 | Additional result | What to do |
 | --- | --- |
-| `busy` | Another process holds the lock for this hash. Check the local scan later. |
+| `busy` | Another process is requesting this hash, recording an attempt or repairing the directory. Check the local scan later. |
 | `in-flight` | Core reports that height outstanding on at least one connection. Wait for it to clear or for the block to arrive. Core reports heights, so this check can also defer a different block at the same height. |
-| `review-required` | The previous approval, gap or connection no longer matches. Resume the scan and inspect the latest connections before making a fresh choice. |
+| `review-required` | The installation, previous approval, gap or connection changed. Resume the scan and inspect the latest connections before making a fresh choice. |
 
-The directory holds a stable SQLite lock file for each requested hash and a `requests.json` file containing the latest random attempt identifier per block. No peer address, connection ID or wallet key is saved there. The first submission requires a null prior identifier. Every subsequent submission requires the exact latest identifier and a fresh decision. Roux records the attempt **before** dispatch. A process crash releases the lock. The identifier remains even if the process died before Core saw a request.
+The [history store](../src/direct-funding/lnd-history-store.ts) checks the directory identity and matches `requests.json` against the sibling's `anchor.json`. Both hold a random installation ID and the latest random attempt ID per block. The first request requires a null prior ID. Every subsequent request requires the latest ID and a fresh decision. Roux commits the anchor first, then the working copy, before dispatch. No peer address, session or wallet key goes into either record. SQLite locks in the sibling survive replacement of the working directory and release on process exit.
 
-Keep the directory intact. Never delete a lock to take over. A wait ending, a missing acknowledgement or a process exit cannot establish whether the block will arrive. Resume the scan and check locally before choosing again. There is no automatic retry. Separate directories, uncoordinated RPC clients and the single-process helpers do not participate in this guard. Only the scan can verify and save progress.
+#### Recover a missing, replaced or outdated directory
+
+1. **Stop requesting blocks.** Keep the original wallet reservation, journal and scan. Check whether the block arrived locally. A timeout or missing reply cannot tell you whether Core received the request.
+2. Check that the sibling is the original, current one. If the working path still exists, move it aside intact under the same private parent. Never delete locks, restore the sibling from the same backup or copy an old request file over the anchor.
+3. Call `recoverLndRegtestHistory(directory)` from `roux/lnd`. If it returns `busy`, wait for other processes and check the path again. Simultaneous repairs can all report `busy`. If the path is still absent, let one process repeat the repair. Recovery refuses an occupied path. It preserves the latest attempt ID for every block, changes the installation ID and installs a new directory by rename. It cannot contact a peer. If interrupted before installation with the working path still absent, repeat this step with the intact sibling.
+4. After `recovered`, resume the original scan. Discard **every** earlier selection, even one made before the first request. If the block is still missing, review again. Wait for an outstanding transfer or explicitly select a current source. Only the scan can verify and save progress.
+
+If the sibling is missing, unreadable or also rolled back, stop. An old copy alone cannot establish which requests reached Core. Matching rollbacks of both records on the original filesystem can be indistinguishable from current state. Do not initialize over missing history. Older experimental directories without an anchor cannot be adopted automatically. Separate directories, single-process helpers and other RPC clients bypass this coordination.
 
 ## How the late recovery test works
 
@@ -448,7 +457,7 @@ The experiment flushes confirmed chain state and reuses the original data direct
 
 ## When the chain changes while the owner is offline
 
-Run the [twenty-one paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
+Run the [twenty-three paired cases](../tests/wire/lnd-scb/exit-outages.ts) in Roux after the setup above. Each run has a new chain, a full LND deadline and a second Bitcoin Core process. The first command exercises the block checks without a miner.
 
 ```sh
 npx mocha --exit tests/unit/lnd-chain.test.ts tests/unit/lnd-exit-outage.test.ts
@@ -529,12 +538,17 @@ The tests compare peer block traffic with the local block read and check every r
 
 ### Two processes request the same block
 
-Use `--grep fork-prune-shared-` for the [two process races](../tests/wire/lnd-scb/exit-history-shared.ts). Both start after seven verified blocks. Separate requesters share one directory and approval. The controller holds the winner at dispatch until the other reports `busy`. It then kills the winner.
+Use `--grep fork-prune-shared-` for the [four process races](../tests/wire/lnd-scb/exit-history-shared.ts). All start after seven verified blocks. Separate requesters share one directory and approval. The controller holds the winner at dispatch until the other reports `busy`. It then kills the winner.
 
 - `fork-prune-shared-provider` pauses the primary archive and forwards the winning request for 2,131 to Core. After the crash, the first approval is stale and a fresh review sees the request in flight. The original peer delivers after resuming. The backup receives no request.
 - `fork-prune-shared-payout` gives the two requesters different sources. The winner stops before the controller forwards anything. Core and LND restart. The archives connect in reverse order. The old selection cannot send a request to the newly assigned peer. The controller reviews the new session and explicitly requests 2,281 once.
 
-Both runs require identical scan bytes throughout contention and a complete 607-block review. The controller keeps Core fixed for each worker's IPC session. The [transport tests](../tests/unit/lnd-shared-history.test.ts) separately check socket reuse and rejection on disconnect.
+Run just the directory recovery pair with `--grep fork-prune-shared-restore-`.
+
+- `fork-prune-shared-restore-provider` moves the directory away while the winning process holds the request lock. Repair reports `busy`. After the winner dies, recovery keeps its attempt ID. The original block arrives without a second request.
+- `fork-prune-shared-restore-payout` rolls the working record back in place and later substitutes a byte-identical copy of the latest directory. Both stop the request. After repair the previous selection fails even on the original connection. After Core restarts, a fresh choice restores the block.
+
+All four runs require identical scan bytes throughout contention and a complete 607-block review. The controller keeps Core fixed for each worker's IPC session. The [transport tests](../tests/unit/lnd-shared-history.test.ts) separately check socket reuse and rejection on disconnect.
 
 ## Remaining limits
 

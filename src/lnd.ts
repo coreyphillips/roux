@@ -140,6 +140,10 @@ export {
 	getLndRegtestScanSources,
 	requestLndRegtestScanBlock
 } from './direct-funding/lnd-history';
+export {
+	initializeLndRegtestHistory,
+	recoverLndRegtestHistory
+} from './direct-funding/lnd-history-store';
 export type {
 	ILndRegtestHistorySource,
 	LndRegtestBlockReview,

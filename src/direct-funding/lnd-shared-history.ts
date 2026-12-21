@@ -1,9 +1,6 @@
 /** Explicit coordination between local owners sharing a single regtest
  * Core node. Keep coordination state separate from the funding ledger. */
-import { randomBytes } from 'node:crypto';
-import { mkdirSync, lstatSync } from 'node:fs';
-import { join } from 'node:path';
-import { FileStorage } from '../storage';
+import { lockTransfer, readHistory, recordAttempt } from './lnd-history-store';
 import type { BitcoinCoreChain } from '../swaps/bitcoin-core-chain';
 import { Core, hash, IChainBlock } from './lnd-chain';
 import {
@@ -15,6 +12,7 @@ import {
 import type { ILndRegtestScanPending } from './lnd-rescan';
 
 export interface ILndRegtestHistorySource {
+	epoch: string;
 	peerId: number;
 	address: string;
 	sessionId: string;
@@ -43,7 +41,8 @@ interface IPeer {
 async function connections(
 	core: Core,
 	block: IChainBlock,
-	tip: string
+	tip: string,
+	epoch: string
 ): Promise<{
 	inFlight: boolean;
 	sources: ILndRegtestHistorySource[];
@@ -69,6 +68,7 @@ async function connections(
 		if (typeof peer.addr !== 'string' || !peer.addr)
 			throw new Error('Missing peer address');
 		sources.push({
+			epoch,
 			peerId: peer.id,
 			address: peer.addr,
 			sessionId: hash(peer.session_id),
@@ -81,15 +81,6 @@ async function connections(
 	return { sources, inFlight };
 }
 
-function attempts(directory: string): FileStorage {
-	return new FileStorage(join(directory, 'requests.json'));
-}
-
-function previous(store: FileStorage, key: string): string | null {
-	const value = store.loadWalletData(key);
-	return value === null ? null : hash(value);
-}
-
 /** No writes or downloads. A previous attempt may have reached Core even
  * if its owner crashed. Never treat the returned revision as consent. */
 export async function reviewLndRegtestBlockTransfer(
@@ -100,40 +91,12 @@ export async function reviewLndRegtestBlockTransfer(
 	const { tip } = scan;
 	const block = await missing(core, scan);
 	if (!block) return { state: 'available' };
-	const previousAttempt = previous(attempts(directory), block.hash);
+	const { attempts, epoch } = readHistory(directory);
 	return {
 		state: 'missing',
-		previousAttempt,
-		...(await connections(core, block, tip))
+		previousAttempt: attempts[block.hash] ?? null,
+		...(await connections(core, block, tip, epoch))
 	};
-}
-
-// Each block has its own stable lock inode. A process exit releases the
-// SQLite writer automatically. No wallet lock spans network I/O.
-function acquire(
-	directory: string,
-	key: string
-): { close(): void } | undefined {
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	const path = join(directory, key + '.sqlite');
-	const info = lstatSync(path, { throwIfNoEntry: false });
-	if (info && (!info.isFile() || info.nlink !== 1))
-		throw new Error('Invalid block lock');
-	const { DatabaseSync } = require('node:sqlite') as {
-		DatabaseSync: new (file: string) => {
-			exec(sql: string): void;
-			close(): void;
-		};
-	};
-	const lock = new DatabaseSync(path);
-	try {
-		lock.exec('BEGIN IMMEDIATE');
-		return lock;
-	} catch (error) {
-		lock.close();
-		if (error.errcode === 5) return undefined; // SQLITE_BUSY
-		throw error;
-	}
 }
 
 export type LndRegtestSharedDelivery =
@@ -163,16 +126,24 @@ export async function requestSharedLndRegtestBlock(
 	if (!block) return 'available';
 	if (chosen.blockHash !== block.hash || chosen.tip !== gap.tip)
 		return 'review-required';
-	const lock = acquire(directory, block.hash);
+	const lock = lockTransfer(directory, block.hash);
 	if (!lock) return 'busy';
 	try {
-		const store = attempts(directory);
-		if (previous(store, block.hash) !== previousAttempt)
+		const { attempts, epoch } = readHistory(directory);
+		if (
+			chosen.epoch !== epoch ||
+			(attempts[block.hash] ?? null) !== previousAttempt
+		)
 			return 'review-required';
 		return await core.withRpcConnection<LndRegtestSharedDelivery>(
 			async (sender) => {
 				if (!(await missing(sender, gap))) return 'available';
-				const { sources, inFlight } = await connections(sender, block, gap.tip);
+				const { sources, inFlight } = await connections(
+					sender,
+					block,
+					gap.tip,
+					epoch
+				);
 				const peer = sources.find((p) => p.peerId === chosen.peerId);
 				if (!peer) return 'disconnected';
 				if (
@@ -184,13 +155,13 @@ export async function requestSharedLndRegtestBlock(
 				if (!(await missing(sender, gap))) return 'available';
 				// Persist intent first. No cached peer ID or automatic replay survives
 				// a crash. Even an ambiguous submission consumes the old approval.
-				store.commitWalletData([
-					{
-						key: block.hash,
-						expected: previousAttempt,
-						value: randomBytes(32).toString('hex')
-					}
-				]);
+				const saved = recordAttempt(
+					directory,
+					block.hash,
+					epoch,
+					previousAttempt
+				);
+				if (saved !== 'saved') return saved;
 				return waitForBlock(core, gap, block, peer.peerId, waitMs, {
 					sender,
 					sessionId: peer.sessionId

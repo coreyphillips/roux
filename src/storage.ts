@@ -15,10 +15,21 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+/** One conditional write. A null expectation requires an absent key. */
+export interface IWalletChange {
+	key: string;
+	expected: string | null;
+	value: string;
+}
+
 /** The store shape beignet's engines persist through. */
 export interface IWalletDataStorage {
 	saveWalletData(key: string, value: string): void;
 	loadWalletData(key: string): string | null;
+	/** Serialize across processes, check every expectation, then commit
+	 * all rows durably or throw. Include ordinary writes in the same lock.
+	 * The self-funding writer requires this capability. */
+	commitWalletData?(changes: readonly IWalletChange[]): void;
 }
 
 /**
@@ -40,6 +51,27 @@ export class MemoryStorage implements IWalletDataStorage {
 	}
 }
 
+/** A rejected comparison changed no rows. I/O errors are never retryable here. */
+export class WalletDataConflict extends Error {
+	constructor() {
+		super('Wallet data changed during commit');
+	}
+}
+
+// The project also builds against Node 20 types, before node:sqlite.
+interface IWriterLock {
+	exec(sql: string): void;
+	close(): void;
+}
+
+function checkRegularFile(file: string): void {
+	const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+	if (stat && (!stat.isFile() || stat.nlink !== 1))
+		throw new Error(
+			'Wallet files must be regular files without links: ' + file
+		);
+}
+
 /**
  * One JSON file, written atomically (temp file, then rename) with mode 0600.
  * A crash mid-write leaves the previous file intact rather than a truncated
@@ -47,7 +79,13 @@ export class MemoryStorage implements IWalletDataStorage {
  * the device is what stops a retry from paying twice.
  */
 export class FileStorage implements IWalletDataStorage {
-	constructor(private readonly filePath: string) {}
+	private readonly filePath: string;
+
+	constructor(filePath: string) {
+		this.filePath = path.resolve(filePath);
+		if (/\.roux-lock(\b|$)/i.test(path.basename(this.filePath)))
+			throw new Error('Reserved wallet lock path');
+	}
 
 	private load(): Record<string, string> {
 		try {
@@ -71,13 +109,83 @@ export class FileStorage implements IWalletDataStorage {
 	}
 
 	saveWalletData(key: string, value: string): void {
-		const rows = this.load();
-		rows[key] = value;
+		this.update((rows) => {
+			rows[key] = value;
+		});
+	}
+
+	commitWalletData(changes: readonly IWalletChange[]): void {
+		if (process.platform === 'win32')
+			throw new Error('Durable wallet batches require directory sync');
+		this.update((rows) => {
+			const seen = new Set<string>();
+			for (const { key, expected, value } of changes) {
+				if (seen.has(key) || typeof value !== 'string')
+					throw new Error('Wallet data changed during commit');
+				if ((rows[key] ?? null) !== expected) throw new WalletDataConflict();
+				seen.add(key);
+				rows[key] = value;
+			}
+		});
+	}
+
+	// The JSON inode changes at every rename. Lock a stable sibling instead.
+	// SQLite holds an OS lock only for this synchronous read-modify-write.
+	// No wallet data goes into SQLite. Never unlink the lock on timeout.
+	private update(mutate: (rows: Record<string, string>) => void): void {
 		const dir = path.dirname(this.filePath);
 		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-		fs.writeFileSync(tmp, JSON.stringify(rows), { mode: 0o600 });
-		fs.renameSync(tmp, this.filePath);
+		const lock = this.filePath + '.roux-lock';
+		checkRegularFile(lock);
+		const { DatabaseSync } = require('node:sqlite') as {
+			DatabaseSync: new (filename: string) => IWriterLock;
+		};
+		const db = new DatabaseSync(lock);
+		try {
+			db.exec('PRAGMA busy_timeout = 2000');
+			// The sidecar holds no data. Keep its empty rollback journal off disk.
+			db.exec('PRAGMA journal_mode = MEMORY');
+			db.exec('BEGIN IMMEDIATE');
+			checkRegularFile(this.filePath);
+			const rows = this.load();
+			mutate(rows);
+			this.replace(rows, dir);
+		} finally {
+			// Closing rolls back the empty transaction, including on exceptions.
+			db.close();
+		}
+	}
+
+	private replace(rows: Record<string, string>, dir: string): void {
+		const tmp =
+			this.filePath +
+			'.' +
+			process.pid +
+			'.' +
+			process.hrtime.bigint() +
+			'.tmp';
+		const fd = fs.openSync(tmp, 'wx', 0o600);
+		let renamed = false;
+		try {
+			try {
+				fs.writeFileSync(fd, JSON.stringify(rows));
+				fs.fsyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
+			fs.renameSync(tmp, this.filePath);
+			renamed = true;
+			if (process.platform !== 'win32') {
+				const directory = fs.openSync(dir, 'r');
+				try {
+					fs.fsyncSync(directory);
+				} finally {
+					fs.closeSync(directory);
+				}
+			}
+		} finally {
+			if (!renamed) fs.rmSync(tmp, { force: true });
+		}
 	}
 
 	loadWalletData(key: string): string | null {

@@ -1,0 +1,80 @@
+{
+  "terms": {
+    "recipient": "03d54507eb36534b2740991ec6acca63636b95506063f16f650d11c87b43bdb737",
+    "provider": "026d427da17eb858baa582633e779f5e842d289353cd1ce8e3403fcfe0c763d421",
+    "point": "540b09b8d9c424f6505fdc26150d01918acb4d5770df6e6b4f8b0ac68e252df0:0",
+    "capacitySat": 150000,
+    "localBalanceSat": 100000,
+    "maxReserveSat": 1500
+  },
+  "evidence": {
+    "fundingHex": "0200000002455dc11c15d7045bd0497ea7ef89fb12c0377588897ad3c03e76abfa0b0516a40000000000ffffffff4d0b33e6a5c732d7d755aab328137b38167f6df3ddf643d05741a8053382ed3f0000000000ffffffff01f049020000000000220020fe02135c05836d4f5b639c65c714f582dca4f4d1ad655763201830fecf47b6ca00000000",
+    "providerFundingKey": "02766e0f3e42ede24e6520869c5fee42c1a1c5d6112047f08bf0fa7c0e24917322",
+    "commitmentHex": "0200000001f02d258ec60a8b4f6b6edf70574dcb8a91010d1526dc5f50f624c4d9b8090b54000000000021764f80044a01000000000000220020038047ecf9b78a2dde8b265044fa16fd8b9931dd407fbd9f7625b4d62917c5874a010000000000002200204ddd8184a66f4a1d433b84ee435acfe3dd88c4d33842b0b1c1abad51bb61ecb0a0bf0000000000002200201d807e69becea630a1964d3c7b11063862190fc018c5be379fdb8f20efae2678a0860100000000002200205be9b36a5624d865eb23ecf7f59fd46b66f8a2f2f94bde0f5b7e4ee7693fa38f42bad720",
+    "fundingSignedHex": "ee240b4ffba7a00533a4e56404cdaa9fe24d6bc6116e86ff2944cb8dac91bfdf2cdc7ede92363c53aea03a262cb2e5e9694f77a1d1ebf400f436a581688b2436"
+  },
+  "snapshot": {
+    "info": {
+      "identity_pubkey": "03d54507eb36534b2740991ec6acca63636b95506063f16f650d11c87b43bdb737",
+      "chains": [
+        {
+          "chain": "bitcoin",
+          "network": "regtest"
+        }
+      ],
+      "synced_to_chain": true
+    },
+    "pending": {
+      "pending_open_channels": [
+        {
+          "channel": {
+            "remote_node_pub": "026d427da17eb858baa582633e779f5e842d289353cd1ce8e3403fcfe0c763d421",
+            "channel_point": "540b09b8d9c424f6505fdc26150d01918acb4d5770df6e6b4f8b0ac68e252df0:0",
+            "capacity": "150000",
+            "local_balance": "100000",
+            "remote_balance": "49056",
+            "local_chan_reserve_sat": "1500",
+            "remote_chan_reserve_sat": "1500",
+            "initiator": "INITIATOR_REMOTE",
+            "commitment_type": "ANCHORS",
+            "num_forwarding_packages": "0",
+            "chan_status_flags": "",
+            "private": false,
+            "memo": "",
+            "custom_channel_data": ""
+          }
+        }
+      ]
+    },
+    "open": {
+      "channels": []
+    },
+    "fundingKey": {
+      "raw_key_bytes": "AqvzYJYumQnfzrlbeMVNkvf4yF4u2xL1M/bSE08sP3dt",
+      "key_loc": {
+        "key_family": 0,
+        "key_index": 0
+      }
+    },
+    "paymentKey": {
+      "raw_key_bytes": "Apik5YzQu4VVLMguBA4m57It6aUV+pJARBuTutUUocmX",
+      "key_loc": {
+        "key_family": 3,
+        "key_index": 0
+      }
+    }
+  },
+  "active": {
+    "channel_point": "540b09b8d9c424f6505fdc26150d01918acb4d5770df6e6b4f8b0ac68e252df0:0",
+    "commitment_type": "ANCHORS",
+    "capacity": "150000",
+    "local_balance": "100000",
+    "local_chan_reserve_sat": "1500",
+    "chan_status_flags": "ChanStatusDefault",
+    "active": true,
+    "initiator": false,
+    "remote_pubkey": "026d427da17eb858baa582633e779f5e842d289353cd1ce8e3403fcfe0c763d421",
+    "zero_conf": false,
+    "push_amount_sat": "100000"
+  }
+}

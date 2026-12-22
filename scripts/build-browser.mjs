@@ -56,7 +56,7 @@ await build({
 				}));
 				// FileStorage and FileSecretProvider are removed by tree shaking.
 				// Beignet also has optional, lazy requires for Node TCP and TLS.
-				builder.onResolve({ filter: /^(fs|path|net|tls)$/ }, ({ path }) => ({
+				builder.onResolve({ filter: /^(fs|path|net|tls|node:sqlite)$/ }, ({ path }) => ({
 					path,
 					namespace: 'unavailable',
 					sideEffects: false

@@ -239,7 +239,7 @@ Use the provider's full URI, including its relay hint. Discovery defaults off. A
 
 ## Recover a swap
 
-Keep one ledger per wallet and network, run one writer per ledger, and back it up with your keys. By default the ledger contains private claim or refund keys and may contain preimages. Log swap IDs and states, and keep full records private.
+Keep one ledger per wallet and network, run one swap writer per ledger, and back it up with your keys. Make an independent copy of the ledger. Hard links (`ln` or `cp -l`) and symbolic links can prevent saves during an active swap. `FileStorage` serializes individual writes using Node’s built-in SQLite and an empty `<ledger>.roux-lock` file. Leave that file in place. By default the ledger contains private claim or refund keys and may contain preimages. Log swap IDs and states, and keep full records private.
 
 <details>
 <summary>Keep swap recovery keys in your wallet or a separate seed file</summary>
@@ -338,3 +338,7 @@ npm test -- --grep '\(docker\)' --invert
 ```
 
 The isolated tests exercise both provider engines and peer transports. The live suites use Beignet's regtest Docker nodes, open channels, broadcast transactions and mine blocks. Run them sequentially on a dedicated stack with `REQUIRE_SWAP_LIVE=1 npm run test:swap:live`. [Wire tests](tests/wire) · [Runnable examples](example/README.md) · [MIT license](LICENSE)
+
+### Check an incoming channel on regtest
+
+The [LND opening experiment](docs/lnd-opening.md) separates read-only observation from an explicit regtest spend using a local Core wallet and stock LND with WalletKit. All self-funding processes must [share one ledger](docs/lnd-opening.md#coordinate-attempts-from-the-same-wallet).

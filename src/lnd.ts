@@ -95,3 +95,63 @@ export function createLndClient(options: ILndClientOptions): BeignetClient {
 		log
 	});
 }
+
+export { observeLndOpening } from './direct-funding/lnd-opening';
+export type {
+	IOpeningTerms,
+	IOpeningEvidence,
+	IOpeningKeyIndices,
+	IOpeningKeySearch,
+	IOpeningObservation
+} from './direct-funding/lnd-opening';
+
+export {
+	listLndRegtestFundingAttempts,
+	loadLndRegtestCheckpoint
+} from './direct-funding/lnd-journal';
+export {
+	captureLndRegtestCheckpoint,
+	fundLndRegtestChannel,
+	getLndRegtestFundingStatus,
+	getLndRegtestRecoveryStatus,
+	resumeLndRegtestRecoveryScan
+} from './direct-funding/lnd-self-funding';
+export type {
+	ILndRegtestFunding,
+	ILndRegtestFundingReview,
+	ILndRegtestRecoveryStatus,
+	ISelfFundingTerms
+} from './direct-funding/lnd-self-funding';
+
+export type {
+	FundingRecoveryState,
+	ILndBackupFields,
+	LndBackupReader
+} from './direct-funding/lnd-recovery';
+
+export type { ILndFundingSpend } from './direct-funding/lnd-chain';
+
+export type {
+	ILndRegtestBlockTransfer,
+	LndRegtestBlockDelivery,
+	LndRegtestScanSources
+} from './direct-funding/lnd-history';
+export {
+	createLndRegtestBlockTransfer,
+	getLndRegtestScanSources,
+	requestLndRegtestScanBlock
+} from './direct-funding/lnd-history';
+export {
+	initializeLndRegtestHistory,
+	recoverLndRegtestHistory
+} from './direct-funding/lnd-history-store';
+export type {
+	ILndRegtestHistorySource,
+	LndRegtestBlockReview,
+	LndRegtestSharedDelivery
+} from './direct-funding/lnd-shared-history';
+export {
+	reviewLndRegtestBlockTransfer,
+	requestSharedLndRegtestBlock
+} from './direct-funding/lnd-shared-history';
+export type { ILndRegtestScanPending } from './direct-funding/lnd-rescan';

@@ -238,6 +238,57 @@ describe('Self-funding to stock LND from the owner’s Core wallet', function ()
 		});
 	}
 
+	it('leaves no reservation if either input disappears during approval', async function () {
+		if (process.env.ROUX_LND_OPENING_REGTEST !== '1') return this.skip();
+		const {
+			runExternalFundingRegtest
+		} = require('../../node_modules/beignet/scripts/regtest-live/external-funding-lnd');
+		const dir = mkdtempSync(join(tmpdir(), 'roux-approval-'));
+		const ledger = new FileStorage(join(dir, 'ledger.json'));
+		try {
+			await runExternalFundingRegtest(undefined, {
+				expectUnpublished: true,
+				expectedPayerCalls: [],
+				async selfFund(event: Session): Promise<null> {
+					const tip = await event.core.rpc('getbestblockhash');
+					for (const missing of ['payer', 'provider']) {
+						const options = openingOptions(
+							event,
+							randomBytes(32).toString('hex')
+						);
+						let approved = false;
+						options.approve = async (): Promise<boolean> => {
+							approved = true;
+							return true;
+						};
+						// Simulate a mempool spend during review with no new block.
+						options.core = {
+							async rpc<T>(method: string, params: unknown[] = []): Promise<T> {
+								if (approved && method === 'gettxout') {
+									const payer =
+										params[0] + ':' + params[1] === event.payerPoint;
+									if (payer === (missing === 'payer')) return null as T;
+								}
+								return event.core.rpc<T>(method, params);
+							}
+						};
+						await assert.rejects(
+							fundLndRegtestChannel(options, ledger),
+							/Missing, spent/
+						);
+						assert(approved);
+						assert.equal(await event.core.rpc('getbestblockhash'), tip);
+						assert.deepEqual(listLndRegtestFundingAttempts(ledger), []);
+						assert.deepEqual(await event.core.rpc('listlockunspent'), []);
+					}
+					return null;
+				}
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	for (const boundary of ['signing', 'publishing'] as const) {
 		it(
 			'stops if another wallet client removes the coin lock before ' + boundary,

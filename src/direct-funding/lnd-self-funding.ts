@@ -529,12 +529,9 @@ export async function fundLndRegtestChannel(
 		'Self-funding needs durable atomic storage'
 	);
 	assertUnused(storage, terms);
-	const { tip, payer, feeSat } = await checkContributions(
-		core,
-		terms,
-		evidence.fundingHex,
-		providerSignedHex
-	);
+	const contributions = (): ReturnType<typeof checkContributions> =>
+		checkContributions(core, terms, evidence.fundingHex, providerSignedHex);
+	const { tip, payer, feeSat } = await contributions();
 	const observation = await observeLndOpening(lnd, terms, evidence, keys, tip);
 	check(observation.state === 'pending', 'Expected a pending opening');
 	const ep = openingEndpoint(lnd);
@@ -583,6 +580,12 @@ export async function fundLndRegtestChannel(
 				current.localBalanceSat === observation.localBalanceSat,
 			'Opening changed during approval'
 		);
+		// A mempool spend during review need not change the chain tip.
+		const reviewed = await contributions();
+		check(
+			reviewed.tip === tip && reviewed.feeSat === feeSat,
+			'Funding changed during approval'
+		);
 	}
 	check(
 		(await core.rpc('getbestblockhash')) === tip,
@@ -604,14 +607,8 @@ export async function fundLndRegtestChannel(
 		(await core.rpc('lockunspent', [false, coins, true])) === true,
 		'Could not persist the selected coin lock'
 	);
-	// Key discovery can span several RPCs. Read both coins again after
-	// reserving the payer coin. A mempool spend need not change the tip.
-	const current = await checkContributions(
-		core,
-		terms,
-		evidence.fundingHex,
-		providerSignedHex
-	);
+	// The inputs can still change while Core acquires the lock.
+	const current = await contributions();
 	check(current.tip === tip, 'Chain tip changed before signing');
 	record('signing');
 	await recheckWindow();

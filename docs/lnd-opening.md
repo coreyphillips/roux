@@ -59,7 +59,7 @@ The `roux/lnd` entry point separates observation, an explicit regtest spend and 
 
 ### Ask for confirmation after local verification
 
-A trusted local caller of `fundLndRegtestChannel` can supply `approve(review)`. Roux presents a frozen summary of the checked nodes, input and channel point, balances, costs, confirmation depth and deadlines. The callback receives no credentials, signed transaction or backup bytes. Only a literal `true` proceeds. A refusal, exception or expired review stops before the wallet reservation. After approval Roux checks the pending channel and funding window again before continuing. A caller that omits the callback is responsible for prior approval of the exact terms.
+A trusted local caller of `fundLndRegtestChannel` can supply `approve(review)`. Roux presents a frozen summary of the checked nodes, input and channel point, balances, costs, confirmation depth and deadlines. The callback receives no credentials, signed transaction or backup bytes. Only a literal `true` proceeds. A refusal, exception or expired review stops before the wallet reservation. After approval Roux checks the pending channel, funding window, chain tip and both inputs before reserving the payer coin. It checks both inputs again after locking. A caller that omits the callback is responsible for prior approval of the exact terms.
 
 The web test keeps the callback on the server. The browser can only accept or decline a specific decision. It cannot supply a replacement transaction, recipient, invoice or amount.
 
